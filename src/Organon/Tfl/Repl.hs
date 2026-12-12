@@ -9,7 +9,9 @@ import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
 import qualified Data.Text.IO as TIO
-import Organon.Tfl.Parser (parseInference, parseStatement)
+import Organon.Tfl.Document (fromConcreteH)
+import Organon.Tfl.Hole (HoleSolution (..), InferenceH (InfH), StatementH (..), solveHoles)
+import Organon.Tfl.Parser (parseInference, parseInferenceH, parseStatement)
 import Organon.Tfl.Pretty
 import Organon.Tfl.Types
 import Organon.Tfl.Validity
@@ -95,7 +97,8 @@ printHelp =
         [ "Commands:",
           "  :validate <inference>   Check cancellation validity (default for bare input)",
           "  :prove <inference>      Validate and show which terms cancel",
-          "  :solve <premises>       Compute valid conclusion from premises (use ? for holes)",
+          "  :solve <premises>       Compute valid conclusion from premises",
+          "  :solve <inference>      Fill ? holes (+ ?, every ? is P, + R<1,?>) or a ? conclusion",
           "  :output tfl|english     Set display mode (algebraic or English)",
           "  :help                   Show this help",
           "  :quit                   Exit",
@@ -109,7 +112,7 @@ printHelp =
           "  * Socrates is Human; every Human is Mortal; therefore * Socrates is Mortal",
           "",
           "Signs: + (affirmed), - (denied), * (wild/singular)",
-          "Complemented terms: non-P",
+          "Complemented terms: -P (algebraic), non-P (English)",
           "",
           "Shortcuts: :v, :p, :s, :o, :h, :q"
         ]
@@ -148,21 +151,42 @@ handleProve mode input =
           mapM_ (\e -> liftIO $ TIO.putStrLn $ "  " <> e) errs
 
 handleSolve :: DisplayMode -> Text -> InputT IO ()
-handleSolve mode input =
-  -- Parse premises (semicolon-separated statements) and compute
-  -- the valid conclusion from uncancelled terms.
-  case parseStatements input of
-    Left err -> liftIO $ TIO.putStrLn $ "Parse error: " <> err
-    Right stmts
-      | length stmts < 2 ->
-          liftIO $ TIO.putStrLn "Need at least 2 premises to solve."
-      | otherwise -> do
-          let cancel = cancellation stmts
-              uncancelledSTs = map snd (uncancelled cancel)
-              solved = Statement uncancelledSTs
-          liftIO $ TIO.putStrLn $ prettyCancellation cancel
-          liftIO $ TIO.putStrLn ""
-          liftIO $ TIO.putStrLn $ "Conclusion: " <> renderStatement mode solved
+handleSolve mode input
+  | T.any (== '?') input =
+      -- An inference with holes: fill term and subscript holes, or compute
+      -- a @?@ conclusion.
+      case parseInferenceH input of
+        Left err -> liftIO $ TIO.putStrLn $ "Parse error: " <> err
+        Right infH@(InfH premHs conclH) ->
+          case (solveHoles infH, traverse fromConcreteH premHs, conclH) of
+            (Just [], _, _) -> liftIO $ TIO.putStrLn "No solution."
+            (Just solutions, _, _) ->
+              liftIO $
+                TIO.putStrLn $
+                  T.intercalate "\n\n" (map (renderInference mode . solInference) solutions)
+            (Nothing, Just stmts, WholeStmtH) -> solveConclusion mode stmts
+            _ ->
+              liftIO $
+                TIO.putStrLn
+                  "Cannot solve: use term holes (+ ?, every ? is P), subscript holes (+ R<1,?>) or ? for the whole conclusion."
+  | otherwise =
+      -- Premises only (semicolon-separated statements).
+      case parseStatements input of
+        Left err -> liftIO $ TIO.putStrLn $ "Parse error: " <> err
+        Right stmts -> solveConclusion mode stmts
+
+-- | Compute the valid conclusion from the premises' uncancelled terms.
+solveConclusion :: DisplayMode -> [Statement] -> InputT IO ()
+solveConclusion mode stmts
+  | length stmts < 2 =
+      liftIO $ TIO.putStrLn "Need at least 2 premises to solve."
+  | otherwise = do
+      let cancel = cancellation stmts
+          uncancelledSTs = map snd (uncancelled cancel)
+          solved = Statement uncancelledSTs
+      liftIO $ TIO.putStrLn $ prettyCancellation cancel
+      liftIO $ TIO.putStrLn ""
+      liftIO $ TIO.putStrLn $ "Conclusion: " <> renderStatement mode solved
 
 -- ---------------------------------------------------------------------------
 -- Helpers

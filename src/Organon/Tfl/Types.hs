@@ -13,6 +13,9 @@ module Organon.Tfl.Types
     isNegative,
     isWild,
     term,
+    termBaseName,
+    complementTerm,
+    isComplemented,
     defaultRelForms,
     lookupRelForms,
   )
@@ -32,11 +35,13 @@ data Sign = Plus | Minus
 data WildSign = Wild | Fixed Sign
   deriving stock (Eq, Ord, Show)
 
--- | A term is a named concept, optionally complemented (non-P).
-data Term = Term
-  { termName :: Text,
-    complemented :: Bool
-  }
+-- | A term in TFL. Terms are recursively defined: a term is either an
+--   atomic name or the complement of another term.
+--   Algebraic: @P@, @-P@ (complement), @--P@ (double complement).
+--   English: @P@, @non-P@, @non-non-P@.
+data Term
+  = TermName Text
+  | TermComp Term
   deriving stock (Eq, Ord, Show)
 
 -- | A term expression: either an atomic term or a conjunction of signed terms.
@@ -66,7 +71,21 @@ data SignedTerm = SignedTerm
 term :: SignedTerm -> Term
 term st = case termExpr st of
   Atomic t -> t
-  Compound _ -> Term "" False
+  Compound _ -> TermName ""
+
+-- | Extract the base (innermost) name from a possibly-complemented term.
+termBaseName :: Term -> Text
+termBaseName (TermName n) = n
+termBaseName (TermComp t) = termBaseName t
+
+-- | Wrap a term in one layer of complementation.
+complementTerm :: Term -> Term
+complementTerm = TermComp
+
+-- | Is this term complemented (at the outermost level)?
+isComplemented :: Term -> Bool
+isComplemented (TermComp _) = True
+isComplemented (TermName _) = False
 
 -- | A statement is a list of signed terms.
 --   Two-term statements correspond to categorical propositions:

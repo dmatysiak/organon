@@ -147,7 +147,7 @@ checkConclusion uncancelledSTs conclSTs =
   let -- Normalize: sort both lists for multiset comparison.
       -- For matching purposes, Wild in the conclusion unifies with
       -- any sign in the uncancelled terms (and vice versa).
-      sortST = sortOn (\st -> (termName (term st), complemented (term st), sign st))
+      sortST = sortOn (\st -> (term st, sign st, positions st))
       sortedU = sortST uncancelledSTs
       sortedC = sortST conclSTs
 
@@ -190,10 +190,10 @@ signsCompatible _ Wild = True
 signsCompatible s1 s2 = s1 == s2
 
 -- | Sorting key for signed terms. Compound terms sort after atomic ones.
-termKey :: SignedTerm -> (Text, Bool, [Int], WildSign)
+termKey :: SignedTerm -> (Term, [Int], WildSign)
 termKey st = case termExpr st of
-  Atomic t -> (termName t, complemented t, positions st, sign st)
-  Compound _ -> ("", False, positions st, sign st)
+  Atomic t -> (t, positions st, sign st)
+  Compound _ -> (TermName "", positions st, sign st)
 
 -- | Brief display of a signed term for diagnostics (e.g. "+P", "−S", "*T", "+Lover<1,2>").
 prettySignedTermBrief :: SignedTerm -> Text
@@ -206,8 +206,11 @@ prettySignedTermBrief st =
         [] -> ""
         ps -> "<" <> T.intercalate "," (map (T.pack . show) ps) <> ">"
    in case termExpr st of
-        Atomic t ->
-          let comp = if complemented t then "non-" else ""
-           in signStr <> " " <> comp <> termName t <> posStr
+        Atomic t -> signStr <> " " <> prettyTermAlg t <> posStr
         Compound sts ->
           signStr <> " (" <> T.intercalate " + " (map prettySignedTermBrief sts) <> ")" <> posStr
+
+-- | Algebraic rendering of a term for diagnostic messages.
+prettyTermAlg :: Term -> Text
+prettyTermAlg (TermName n) = n
+prettyTermAlg (TermComp t) = "-" <> prettyTermAlg t

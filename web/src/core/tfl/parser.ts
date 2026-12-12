@@ -1,13 +1,23 @@
 // TFL Parser — ported from Organon.Tfl.Parser
 // Hand-rolled recursive descent (replaces megaparsec).
 
-import type { SignedTermH, StatementH, InferenceH } from "./hole";
+import type {
+  HoleSite,
+  PosH,
+  PositionsH,
+  SignedTermH,
+  StatementH,
+  TermH,
+  InferenceH,
+} from "./hole";
 import {
   Sign,
   Wild,
   Fixed,
   Atomic,
   Compound,
+  TermName,
+  TermComp,
   type WildSign,
   type Term,
   type TermExpr,
@@ -208,36 +218,32 @@ export function isTflTermChar(c: string): boolean {
 
 function tflTermP(p: ParserState): Term | null {
   const s = p.save();
-  let complemented = false;
-  // Check for "non-" prefix (glued in algebraic, lexeme in English)
-  const nons = p.save();
-  if (
-    !p.eof &&
-    p.peek() === "n" &&
-    p.input.substring(p.pos, p.pos + 4) === "non-"
-  ) {
-    p.pos += 4;
-    p.line = nons.line;
-    p.col = nons.col + 4;
-    complemented = true;
+  // Check for "-" prefix (complement in algebraic mode)
+  if (!p.eof && p.peek() === "-") {
+    p.advance();
+    const inner = tflTermP(p);
+    if (inner !== null) return TermComp(inner);
+    p.restore(s);
+    return null;
   }
   const name = p.takeWhile1(isTflTermChar);
   if (name === null) {
     p.restore(s);
     return null;
   }
-  return { termName: name, complemented };
+  return TermName(name);
 }
 
 function englishTermP(p: ParserState): Term | null {
-  let complemented = false;
   if (p.symbol("non-")) {
-    complemented = true;
+    const inner = englishTermP(p);
+    if (inner !== null) return TermComp(inner);
+    return null;
   }
   const name = p.takeWhile1(isTflTermChar);
   if (name === null) return null;
   p.sc();
-  return { termName: name, complemented };
+  return TermName(name);
 }
 
 /** Parse optional positional subscripts: <1>, <1,2>, etc. */
@@ -399,20 +405,75 @@ function separator(p: ParserState): boolean {
 // Regimented English syntax
 // ---------------------------------------------------------------------------
 
+/** A term position in an English statement: a term or a term hole. */
+type EngTerm =
+  | { readonly tag: "term"; readonly term: Term }
+  | { readonly tag: "hole"; readonly site: HoleSite };
+
+/** A predicate: a term expression or a term hole. */
+type EngPred =
+  | { readonly tag: "expr"; readonly expr: TermExpr }
+  | { readonly tag: "hole"; readonly site: HoleSite };
+
+type EngTermParser = (p: ParserState) => EngTerm | null;
+
+/** Term positions of a concrete statement: holes are not accepted. */
+function concreteEngTermP(p: ParserState): EngTerm | null {
+  const t = englishTermP(p);
+  return t === null ? null : { tag: "term", term: t };
+}
+
+/** Term positions of a statement that may hold term holes (`?`). */
+function holeEngTermP(p: ParserState): EngTerm | null {
+  if (!p.eof && p.peek() === "?") {
+    const site: HoleSite = {
+      pos: { posLine: p.line, posCol: p.col },
+      syntax: "english",
+    };
+    p.advance();
+    p.sc();
+    return { tag: "hole", site };
+  }
+  return concreteEngTermP(p);
+}
+
+function engPred(t: EngTerm): EngPred {
+  return t.tag === "term" ? { tag: "expr", expr: Atomic(t.term) } : t;
+}
+
+function slot(
+  sign: WildSign,
+  pred: EngPred,
+  positions: readonly number[],
+): SignedTermH {
+  return pred.tag === "expr"
+    ? { tag: "ConcreteSTH", st: { sign, termExpr: pred.expr, positions } }
+    : {
+        tag: "OpenSTH",
+        sign,
+        term: { tag: "TermHole", site: pred.site },
+        positions: {
+          tag: "Positions",
+          items: positions.map((pos) => ({ tag: "KnownPos", pos })),
+        },
+      };
+}
+
 /** Parse a quantified term: every/no/some/* followed by a term. */
 function quantifiedTermP(
   p: ParserState,
-): { sign: WildSign; term: Term } | null {
+  termP: EngTermParser,
+): { sign: WildSign; term: EngTerm } | null {
   const s = p.save();
   if (p.symbol("every") || p.symbol("no")) {
-    const t = englishTermP(p);
+    const t = termP(p);
     if (t !== null) return { sign: Fixed(Sign.Minus), term: t };
     p.restore(s);
     return null;
   }
   p.restore(s);
   if (p.symbol("some")) {
-    const t = englishTermP(p);
+    const t = termP(p);
     if (t !== null) return { sign: Fixed(Sign.Plus), term: t };
     p.restore(s);
     return null;
@@ -421,7 +482,7 @@ function quantifiedTermP(
   if (!p.eof && p.peek() === "*") {
     p.advance();
     p.sc();
-    const t = englishTermP(p);
+    const t = termP(p);
     if (t !== null) return { sign: Wild, term: t };
     p.restore(s);
     return null;
@@ -436,9 +497,10 @@ function quantifiedTermP(
  */
 function relationalAfterIs(
   p: ParserState,
+  termP: EngTermParser,
   subjSign: WildSign,
-  subj: Term,
-): Statement | null {
+  subj: EngTerm,
+): SignedTermH[] | null {
   const s = p.save();
   // Read the relation name (stops before '-')
   const relName = p.takeWhile1(isTflTermChar);
@@ -448,53 +510,45 @@ function relationalAfterIs(
   }
   // Check for -of or -by suffix
   const remaining = p.input.substring(p.pos);
-  if (remaining.startsWith("-of")) {
+  const active = remaining.startsWith("-of");
+  if (active || remaining.startsWith("-by")) {
     p.pos += 3;
     p.col += 3;
     p.sc();
-    const obj = quantifiedTermP(p);
+    const obj = quantifiedTermP(p, termP);
     if (obj !== null) {
-      return {
-        terms: [
-          { sign: subjSign, termExpr: Atomic(subj), positions: [1] },
-          {
-            sign: Fixed(Sign.Plus),
-            termExpr: Atomic({ termName: relName, complemented: false }),
-            positions: [1, 2],
-          },
-          { sign: obj.sign, termExpr: Atomic(obj.term), positions: [2] },
-        ],
-      };
-    }
-  } else if (remaining.startsWith("-by")) {
-    p.pos += 3;
-    p.col += 3;
-    p.sc();
-    const obj = quantifiedTermP(p);
-    if (obj !== null) {
-      // Passive: subject pos 2, object pos 1
-      return {
-        terms: [
-          { sign: subjSign, termExpr: Atomic(subj), positions: [2] },
-          {
-            sign: Fixed(Sign.Plus),
-            termExpr: Atomic({ termName: relName, complemented: false }),
-            positions: [1, 2],
-          },
-          { sign: obj.sign, termExpr: Atomic(obj.term), positions: [1] },
-        ],
-      };
+      // Active: subject pos 1, object pos 2. Passive: the reverse.
+      const [subjPos, objPos] = active ? [[1], [2]] : [[2], [1]];
+      return [
+        slot(subjSign, engPred(subj), subjPos),
+        slot(Fixed(Sign.Plus), engPred({ tag: "term", term: TermName(relName) }), [1, 2]),
+        slot(obj.sign, engPred(obj.term), objPos),
+      ];
     }
   }
   p.restore(s);
   return null;
 }
 
-type PredicateResult = { pSign: Sign; pExpr: TermExpr };
+type PredicateResult = { pSign: Sign; pred: EngPred };
+
+function conjunction(terms: Term[]): EngPred {
+  return {
+    tag: "expr",
+    expr: Compound(
+      terms.map((t) => ({
+        sign: Fixed(Sign.Plus),
+        termExpr: Atomic(t),
+        positions: [],
+      })),
+    ),
+  };
+}
 
 /** Parse an English predicate: compound conjunction or atomic term. */
 function englishPredicateP(
   p: ParserState,
+  termP: EngTermParser,
   defaultSign: Sign,
 ): PredicateResult | null {
   // Try compound: "X and Y"
@@ -510,23 +564,21 @@ function englishPredicateP(
         if (tn === null) break;
         terms.push(tn);
       }
-      const elems: SignedTerm[] = terms.map((t) => ({
-        sign: Fixed(Sign.Plus),
-        termExpr: Atomic(t),
-        positions: [],
-      }));
-      return { pSign: Sign.Plus, pExpr: Compound(elems) };
+      return { pSign: Sign.Plus, pred: conjunction(terms) };
     }
   }
   p.restore(s);
   // Atomic fallback
-  const pred = englishTermP(p);
+  const pred = termP(p);
   if (pred === null) return null;
-  return { pSign: defaultSign, pExpr: Atomic(pred) };
+  return { pSign: defaultSign, pred: engPred(pred) };
 }
 
 /** Parse a negated predicate: "(both non-X and non-Y)" or atomic. */
-function englishNegatedPredicateP(p: ParserState): PredicateResult | null {
+function englishNegatedPredicateP(
+  p: ParserState,
+  termP: EngTermParser,
+): PredicateResult | null {
   const s = p.save();
   if (p.symbol("(") && p.symbol("both")) {
     const terms: Term[] = [];
@@ -539,182 +591,84 @@ function englishNegatedPredicateP(p: ParserState): PredicateResult | null {
         terms.push(tn);
       }
       if (p.symbol(")") && terms.length >= 2) {
-        const elems: SignedTerm[] = terms.map((t) => ({
-          sign: Fixed(Sign.Plus),
-          termExpr: Atomic(t),
-          positions: [],
-        }));
-        return { pSign: Sign.Minus, pExpr: Compound(elems) };
+        return { pSign: Sign.Minus, pred: conjunction(terms) };
       }
     }
   }
   p.restore(s);
   // Atomic fallback
-  const pred = englishTermP(p);
+  const pred = termP(p);
   if (pred === null) return null;
-  return { pSign: Sign.Minus, pExpr: Atomic(pred) };
+  return { pSign: Sign.Minus, pred: engPred(pred) };
 }
 
-function englishEvery(p: ParserState): Statement | null {
+/**
+ * Parse an English statement, given the parser for its term positions:
+ * every S is P, no S is P, some S is [not] P, * T is [not] P.
+ */
+function englishSlotsP(
+  p: ParserState,
+  termP: EngTermParser,
+): SignedTermH[] | null {
   const s = p.save();
-  if (!p.symbol("every")) {
+  let subjSign: WildSign;
+  let predSign = Sign.Plus;
+  let allowNot = false;
+  if (p.symbol("every")) {
+    subjSign = Fixed(Sign.Minus);
+  } else if (p.symbol("no")) {
+    subjSign = Fixed(Sign.Minus);
+    predSign = Sign.Minus;
+  } else if (p.symbol("some")) {
+    subjSign = Fixed(Sign.Plus);
+    allowNot = true;
+  } else if (!p.eof && p.peek() === "*") {
+    p.advance();
+    p.sc();
+    subjSign = Wild;
+    allowNot = true;
+  } else {
+    return null;
+  }
+  const subj = termP(p);
+  if (subj === null || !p.symbol("is")) {
     p.restore(s);
     return null;
   }
-  const subj = englishTermP(p);
-  if (subj === null) {
-    p.restore(s);
-    return null;
-  }
-  if (!p.symbol("is")) {
-    p.restore(s);
-    return null;
-  }
-  const rel = relationalAfterIs(p, Fixed(Sign.Minus), subj);
+  const rel = relationalAfterIs(p, termP, subjSign, subj);
   if (rel !== null) return rel;
-  const predResult = englishPredicateP(p, Sign.Plus);
-  if (predResult === null) {
-    p.restore(s);
-    return null;
-  }
-  return {
-    terms: [
-      { sign: Fixed(Sign.Minus), termExpr: Atomic(subj), positions: [] },
-      {
-        sign: Fixed(predResult.pSign),
-        termExpr: predResult.pExpr,
-        positions: [],
-      },
-    ],
-  };
-}
-
-function englishNo(p: ParserState): Statement | null {
-  const s = p.save();
-  if (!p.symbol("no")) {
-    p.restore(s);
-    return null;
-  }
-  const subj = englishTermP(p);
-  if (subj === null) {
-    p.restore(s);
-    return null;
-  }
-  if (!p.symbol("is")) {
-    p.restore(s);
-    return null;
-  }
-  const rel = relationalAfterIs(p, Fixed(Sign.Minus), subj);
-  if (rel !== null) return rel;
-  const predResult = englishPredicateP(p, Sign.Minus);
-  if (predResult === null) {
-    p.restore(s);
-    return null;
-  }
-  return {
-    terms: [
-      { sign: Fixed(Sign.Minus), termExpr: Atomic(subj), positions: [] },
-      {
-        sign: Fixed(predResult.pSign),
-        termExpr: predResult.pExpr,
-        positions: [],
-      },
-    ],
-  };
-}
-
-function englishSome(p: ParserState): Statement | null {
-  const s = p.save();
-  if (!p.symbol("some")) {
-    p.restore(s);
-    return null;
-  }
-  const subj = englishTermP(p);
-  if (subj === null) {
-    p.restore(s);
-    return null;
-  }
-  if (!p.symbol("is")) {
-    p.restore(s);
-    return null;
-  }
-  const rel = relationalAfterIs(p, Fixed(Sign.Plus), subj);
-  if (rel !== null) return rel;
-  const neg = p.symbol("not");
+  const neg = allowNot && p.symbol("not");
   const predResult = neg
-    ? englishNegatedPredicateP(p)
-    : englishPredicateP(p, Sign.Plus);
+    ? englishNegatedPredicateP(p, termP)
+    : englishPredicateP(p, termP, predSign);
   if (predResult === null) {
     p.restore(s);
     return null;
   }
-  return {
-    terms: [
-      { sign: Fixed(Sign.Plus), termExpr: Atomic(subj), positions: [] },
-      {
-        sign: Fixed(predResult.pSign),
-        termExpr: predResult.pExpr,
-        positions: [],
-      },
-    ],
-  };
-}
-
-function englishWild(p: ParserState): Statement | null {
-  const s = p.save();
-  if (p.eof || p.peek() !== "*") {
-    p.restore(s);
-    return null;
-  }
-  p.advance();
-  p.sc();
-  const subj = englishTermP(p);
-  if (subj === null) {
-    p.restore(s);
-    return null;
-  }
-  if (!p.symbol("is")) {
-    p.restore(s);
-    return null;
-  }
-  const rel = relationalAfterIs(p, Wild, subj);
-  if (rel !== null) return rel;
-  const neg = p.symbol("not");
-  const predResult = neg
-    ? englishNegatedPredicateP(p)
-    : englishPredicateP(p, Sign.Plus);
-  if (predResult === null) {
-    p.restore(s);
-    return null;
-  }
-  return {
-    terms: [
-      { sign: Wild, termExpr: Atomic(subj), positions: [] },
-      {
-        sign: Fixed(predResult.pSign),
-        termExpr: predResult.pExpr,
-        positions: [],
-      },
-    ],
-  };
+  return [
+    slot(subjSign, engPred(subj), []),
+    slot(Fixed(predResult.pSign), predResult.pred, []),
+  ];
 }
 
 function englishStatementP(p: ParserState): Statement | null {
-  const s = p.save();
-  let stmt: Statement | null;
-  stmt = englishEvery(p);
-  if (stmt !== null) return stmt;
-  p.restore(s);
-  stmt = englishNo(p);
-  if (stmt !== null) return stmt;
-  p.restore(s);
-  stmt = englishSome(p);
-  if (stmt !== null) return stmt;
-  p.restore(s);
-  stmt = englishWild(p);
-  if (stmt !== null) return stmt;
-  p.restore(s);
-  return null;
+  const slots = englishSlotsP(p, concreteEngTermP);
+  if (slots === null) return null;
+  const terms: SignedTerm[] = [];
+  for (const sth of slots) {
+    if (sth.tag !== "ConcreteSTH") return null;
+    terms.push(sth.st);
+  }
+  return { terms };
+}
+
+/**
+ * Parse an English statement in which the subject, an atomic predicate
+ * or a relational object may be a term hole (`?`).
+ */
+function englishStatementHP(p: ParserState): StatementH | null {
+  const terms = englishSlotsP(p, holeEngTermP);
+  return terms === null ? null : { tag: "StmtH", terms };
 }
 
 // ---------------------------------------------------------------------------
@@ -785,33 +739,104 @@ function inferenceP(p: ParserState): Inference | null {
 // Hole-aware parsers
 // ---------------------------------------------------------------------------
 
+/**
+ * Parse subscripts that may hold holes: `<1,?>` has one unknown index,
+ * `<?>` stands for the whole list. Returns null on malformed subscripts.
+ */
+function positionsHP(p: ParserState): PositionsH | null {
+  if (p.eof || p.peek() !== "<") return { tag: "Positions", items: [] };
+  p.advance(); // consume '<'
+  const items: PosH[] = [];
+  for (;;) {
+    if (!p.eof && p.peek() === "?") {
+      items.push({ tag: "PosHole", at: { posLine: p.line, posCol: p.col } });
+      p.advance();
+    } else {
+      const n = parseDecimal(p);
+      if (n === null) return null;
+      items.push({ tag: "KnownPos", pos: n });
+    }
+    if (!p.eof && p.peek() === ",") {
+      p.advance();
+      continue;
+    }
+    break;
+  }
+  if (p.eof || p.peek() !== ">") return null;
+  p.advance(); // consume '>'
+  if (items.length === 1 && items[0].tag === "PosHole") {
+    return { tag: "AllPositionsHole", at: items[0].at };
+  }
+  return { tag: "Positions", items };
+}
+
+/**
+ * Parse an algebraic signed term that may be a hole:
+ * `+ ?`, `+ ?<1>` (term unknown), `+ Love<1,?>`, `+ Girl<?>` (subscripts
+ * unknown), `+ ?<?>` (both) or a bare `?` (sign and term both unknown).
+ */
 function signedTermHP(p: ParserState): SignedTermH | null {
   if (p.symbol("?")) {
     return { tag: "HoleSTH" };
   }
-  const st = algebraicSignedTermP(p);
-  if (st === null) return null;
-  return { tag: "ConcreteSTH", st };
+  const s = p.save();
+  const sign = signCharP(p);
+  if (sign === null) {
+    p.restore(s);
+    return null;
+  }
+  p.hspace();
+  let term: TermH;
+  if (!p.eof && p.peek() === "?") {
+    const site: HoleSite = {
+      pos: { posLine: p.line, posCol: p.col },
+      syntax: "algebraic",
+    };
+    p.advance();
+    term = { tag: "TermHole", site };
+  } else {
+    const compound = compoundTermExprP(p);
+    const atomic = compound === null ? tflTermP(p) : null;
+    if (compound === null && atomic === null) {
+      p.restore(s);
+      return null;
+    }
+    term = { tag: "KnownTerm", expr: compound ?? Atomic(atomic!) };
+  }
+  const positions = positionsHP(p);
+  if (positions === null) {
+    p.restore(s);
+    return null;
+  }
+  p.sc();
+  if (term.tag === "KnownTerm" && positions.tag === "Positions") {
+    const known: number[] = [];
+    for (const ph of positions.items) {
+      if (ph.tag === "KnownPos") known.push(ph.pos);
+    }
+    if (known.length === positions.items.length) {
+      return {
+        tag: "ConcreteSTH",
+        st: { sign, termExpr: term.expr, positions: known },
+      };
+    }
+  }
+  return { tag: "OpenSTH", sign, term, positions };
 }
 
 export function statementHP(p: ParserState): StatementH | null {
-  // Whole-statement hole
+  // Whole-statement hole: a lone '?'. Among other terms, '?' is a
+  // signed-term hole.
   const s = p.save();
   if (p.symbol("?")) {
-    // Make sure '?' is not followed by a term char
-    if (p.eof || !isTflTermChar(p.peek())) {
+    if (p.eof || p.peek() === "\n" || p.peek() === "\r" || p.peek() === ";") {
       return { tag: "WholeStmtH" };
     }
     p.restore(s);
   }
-  // Try English (concrete only)
-  const eng = englishStatementP(p);
-  if (eng !== null) {
-    return {
-      tag: "StmtH",
-      terms: eng.terms.map((st) => ({ tag: "ConcreteSTH" as const, st })),
-    };
-  }
+  // Try English (term holes allowed)
+  const eng = englishStatementHP(p);
+  if (eng !== null) return eng;
   p.restore(s);
   // Algebraic with possible holes
   const terms: SignedTermH[] = [];

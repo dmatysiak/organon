@@ -62,12 +62,12 @@ proof Sorites4
   ∴ - A + E
 
 -- ============================================================
--- Complementation (non- prefix)
+-- Complementation (- prefix)
 -- ============================================================
 
 proof Complement
-  - S + non-P
-  - non-P + Q
+  - S + -P
+  - -P + Q
   ∴ - S + Q
 
 -- ============================================================
@@ -114,7 +114,7 @@ proof UseConv
 -- obv: flip one sign, complement its term
 proof UseObv
   @ModConv obv
-  - non-P + R
+  - -P + R
   ∴ - Q + R
 
 -- ============================================================
@@ -132,3 +132,27 @@ proof FindPremise
   ?
   - S + M
   ∴ - S + P
+
+-- Solve for a missing term: the sign is given, the term is unknown
+proof FindMiddle
+  - M + P
+  - S + ?
+  ∴ - S + P
+
+-- Term holes in English syntax
+proof FindPredicate
+  every M is P
+  every S is M
+  ∴ every S is ?
+
+-- Subscript holes: one index (<1,?>) or the whole list (<?>)
+proof FindSubscripts
+  - Boy<1> + Love<1,?> + Girl<?>
+  - Girl<2> + Woman<2>
+  ∴ - Boy<1> + Love<1,2> + Woman<2>
+
+-- Any term with any subscripts
+proof FindRelatum
+  - Boy<1> + Love<1,2> + Girl<2>
+  - Girl<2> + ?<?>
+  ∴ - Boy<1> + Love<1,2> + Woman<2>

@@ -21,6 +21,7 @@ import Organon.Common.Types (Located (..), SrcPos (..))
 import Organon.Tfl.Hole (SignedTermH (..), StatementH (..))
 import Organon.Tfl.Parser
   ( Parser,
+    getPos,
     isNameChar,
     lexeme,
     lineComment,
@@ -92,11 +93,6 @@ scn = L.space space1 lineComment empty
 
 -- Position helpers
 
-getPos :: Parser SrcPos
-getPos = do
-  sp <- getSourcePos
-  pure (SrcPos (unPos (sourceLine sp)) (unPos (sourceColumn sp)))
-
 located :: Parser a -> Parser (Located a)
 located p = do
   s <- getPos
@@ -146,6 +142,7 @@ fromConcreteH :: StatementH -> Maybe Statement
 fromConcreteH (StmtH sths) = Statement <$> traverse extractST sths
   where
     extractST (ConcreteSTH st) = Just st
+    extractST OpenSTH {} = Nothing
     extractST HoleSTH = Nothing
 fromConcreteH WholeStmtH = Nothing
 

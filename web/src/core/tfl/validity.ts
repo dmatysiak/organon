@@ -9,6 +9,7 @@ import {
   Sign,
   signedTermEq,
 } from "./types";
+import { prettyTerm } from "./pretty";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -84,7 +85,7 @@ function groupByTermAndPositions(entries: Indexed[]): Indexed[][] {
 
 function termExprKey(te: TermExpr): string {
   if (te.tag === "Atomic") {
-    return `A:${te.term.termName}|${te.term.complemented}`;
+    return `A:${prettyTerm(te.term)}`;
   }
   return `C:(${te.elements.map((st) => termExprKey(st.termExpr)).join("+")})`;
 }
@@ -238,8 +239,7 @@ function prettySignedTermBrief(st: SignedTerm): string {
   const posStr =
     st.positions.length === 0 ? "" : "<" + st.positions.join(",") + ">";
   if (st.termExpr.tag === "Atomic") {
-    const comp = st.termExpr.term.complemented ? "non-" : "";
-    return signStr + " " + comp + st.termExpr.term.termName + posStr;
+    return signStr + " " + prettyTerm(st.termExpr.term) + posStr;
   }
   return signStr + " (...)" + posStr;
 }

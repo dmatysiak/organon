@@ -14,13 +14,35 @@ export function Fixed(s: Sign): WildSign {
   return { tag: "Fixed", sign: s };
 }
 
-export type Term = {
-  readonly termName: string;
-  readonly complemented: boolean;
-};
+export type Term =
+  | { readonly tag: "TermName"; readonly name: string }
+  | { readonly tag: "TermComp"; readonly inner: Term };
+
+export function TermName(name: string): Term {
+  return { tag: "TermName", name };
+}
+
+export function TermComp(inner: Term): Term {
+  return { tag: "TermComp", inner };
+}
+
+export function termBaseName(t: Term): string {
+  return t.tag === "TermName" ? t.name : termBaseName(t.inner);
+}
+
+export function isComplemented(t: Term): boolean {
+  return t.tag === "TermComp";
+}
+
+export function complementTerm(t: Term): Term {
+  return TermComp(t);
+}
 
 export function termEq(a: Term, b: Term): boolean {
-  return a.termName === b.termName && a.complemented === b.complemented;
+  if (a.tag === "TermName" && b.tag === "TermName") return a.name === b.name;
+  if (a.tag === "TermComp" && b.tag === "TermComp")
+    return termEq(a.inner, b.inner);
+  return false;
 }
 
 // | A term expression: either an atomic term or a conjunction of signed terms.
@@ -54,9 +76,7 @@ export type SignedTerm = {
 /** Extract the atomic Term from a SignedTerm.
  * For compound terms, returns a placeholder. */
 export function term(st: SignedTerm): Term {
-  return st.termExpr.tag === "Atomic"
-    ? st.termExpr.term
-    : { termName: "", complemented: false };
+  return st.termExpr.tag === "Atomic" ? st.termExpr.term : TermName("");
 }
 
 export type Statement = {

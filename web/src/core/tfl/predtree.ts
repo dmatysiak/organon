@@ -8,6 +8,7 @@
 // ontological categories.
 
 import type { Term, Statement } from "./types";
+import { prettyTerm } from "./pretty";
 import {
   NODE_H,
   nodeWidth,
@@ -46,7 +47,7 @@ export type PredTreeData = {
 // ---------------------------------------------------------------------------
 
 function termKey(t: Term): string {
-  return t.complemented ? "non-" + t.termName : t.termName;
+  return prettyTerm(t);
 }
 
 /** Extract all atomic term keys from a statement. */

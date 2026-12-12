@@ -12,6 +12,8 @@
 --
 --   (3) Complement terms: non-Potential, non-Differentiable
 --       encode privation directly in the term algebra.
+--       (In English mode the non- prefix renders complements;
+--       in algebraic mode the - prefix is used instead.)
 
 rel Actualize "Actualizer-of" "Actualized-by"
 

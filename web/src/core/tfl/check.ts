@@ -1,6 +1,11 @@
 // TFL Document checker — ported from Organon.Tfl.Check
 
-import type { StatementH } from "./hole";
+import {
+  solveHoles,
+  type Filling,
+  type HoleSolution,
+  type StatementH,
+} from "./hole";
 import type {
   Located,
   Premise,
@@ -15,6 +20,8 @@ import {
   prettySignedTerm,
   prettyStatement,
   prettyStatementEnglish,
+  prettyTerm,
+  prettyTermEnglish,
 } from "./pretty";
 import {
   Sign,
@@ -26,6 +33,8 @@ import {
   type RelLexicon,
   Atomic,
   Compound,
+  TermComp,
+  isComplemented,
   flipSign,
   Fixed,
   Wild,
@@ -192,6 +201,10 @@ function checkProofBlock(
 
   const stmtHs = resolved.stmtHs;
   const conclH = block.proofConclusion.locValue;
+
+  const solutions = solveHoles({ premises: stmtHs, conclusion: conclH });
+  if (solutions !== null) return solvedHoleFills(block, solutions);
+
   const concreteStmts = allConcrete(stmtHs);
   const concreteConclusion = fromConcreteH(conclH);
 
@@ -301,6 +314,69 @@ function checkProofBlock(
   };
 }
 
+/** Render a filling; a term is rendered in the syntax of its hole. */
+function renderFilling(f: Filling): string {
+  if (f.tag === "PositionFilling") return f.positions.join(",");
+  if (f.site.syntax === "english") return prettyTermEnglish(f.term);
+  // The space keeps a fill of `-?` with `-P` from reading as a `--` comment.
+  return isComplemented(f.term) ? " " + prettyTerm(f.term) : prettyTerm(f.term);
+}
+
+function fillingPos(f: Filling): SrcPos {
+  return f.tag === "TermFilling" ? f.site.pos : f.at;
+}
+
+/**
+ * Diagnostics and code actions for a proof whose only holes are term and
+ * subscript holes: one code action per solution and one diagnostic per hole.
+ */
+function solvedHoleFills(
+  block: ProofBlock,
+  solutions: HoleSolution[],
+): CheckBlockResult {
+  if (solutions.length === 0) {
+    return {
+      tag: "error",
+      diags: [
+        {
+          diagStart: block.proofName.locStart,
+          diagEnd: block.proofName.locEnd,
+          diagSeverity: Severity.Warning,
+          diagMessage:
+            "No solution: nothing in this proof fills the holes to give a valid inference",
+        },
+      ],
+      fills: [],
+    };
+  }
+  const fillingEnd = (f: Filling): SrcPos => ({
+    posLine: fillingPos(f).posLine,
+    posCol: fillingPos(f).posCol + 1,
+  });
+  const fills: HoleFill[] = solutions.map((sol) => ({
+    holeFillEdits: sol.fillings.map((f) => ({
+      fillEditStart: fillingPos(f),
+      fillEditEnd: fillingEnd(f),
+      fillEditText: renderFilling(f),
+    })),
+    holeFillLabel: sol.fillings
+      .map((f) => "? = " + renderFilling(f).trim())
+      .join(", "),
+  }));
+  // One diagnostic per hole, listing the values it takes across solutions.
+  const diags: Diagnostic[] = solutions[0].fillings.map((f, i) => {
+    const values = solutions.map((sol) => renderFilling(sol.fillings[i]).trim());
+    const kind = f.tag === "TermFilling" ? "Solved term: " : "Solved subscript: ";
+    return {
+      diagStart: fillingPos(f),
+      diagEnd: fillingEnd(f),
+      diagSeverity: Severity.Warning,
+      diagMessage: kind + [...new Set(values)].join(" | "),
+    };
+  });
+  return { tag: "error", diags, fills };
+}
+
 function allConcrete(stmtHs: StatementH[]): Statement[] | null {
   const result: Statement[] = [];
   for (const sh of stmtHs) {
@@ -389,7 +465,7 @@ function wildSignEqCheck(a: WildSign, b: WildSign): boolean {
 
 function termExprKey(te: TermExpr): string {
   if (te.tag === "Atomic") {
-    return `A:${te.term.termName}|${te.term.complemented}`;
+    return `A:${prettyTerm(te.term)}`;
   }
   return `C:(${te.elements.map((st) => termExprKey(st.termExpr)).join("+")})`;
 }
@@ -669,10 +745,7 @@ function flipWildSign(ws: WildSign): WildSign {
 
 function complementTermExpr(te: TermExpr): TermExpr {
   if (te.tag === "Atomic") {
-    return Atomic({
-      termName: te.term.termName,
-      complemented: !te.term.complemented,
-    });
+    return Atomic(TermComp(te.term));
   }
   return Compound(
     te.elements.map((st) => ({

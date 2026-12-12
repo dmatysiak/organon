@@ -1,5 +1,6 @@
 module Main (main) where
 
+import Data.Either (isLeft)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
@@ -19,10 +20,10 @@ import Organon.Tfl.Validity
 
 -- Shorthand constructors
 mkTerm :: Text -> Term
-mkTerm n = Term n False
+mkTerm = TermName
 
 mkCompTerm :: Text -> Term
-mkCompTerm n = Term n True
+mkCompTerm = TermComp . TermName
 
 mkST :: WildSign -> Text -> SignedTerm
 mkST ws n = SignedTerm ws (Atomic (mkTerm n)) []
@@ -83,8 +84,8 @@ parserSpec = describe "Tfl.Parser" $ do
       parseStatement "*Socrates +P"
         `shouldBe` Right (mkStmt [mkST Wild "Socrates", mkST (Fixed Plus) "P"])
 
-    it "parses complemented term: -non-P +S" $
-      parseStatement "-non-P +S"
+    it "parses complemented term: - -P +S" $
+      parseStatement "- -P +S"
         `shouldBe` Right
           (mkStmt [SignedTerm (Fixed Minus) (Atomic (mkCompTerm "P")) [], mkST (Fixed Plus) "S"])
 
@@ -156,8 +157,8 @@ parserSpec = describe "Tfl.Parser" $ do
               SignedTerm (Fixed Minus) (Atomic (mkTerm "Human")) [2]
             ])
 
-    it "parses complemented with subscript: -non-Boy<1>" $
-      parseStatement "-non-Boy<1> +Lover<1,2>"
+    it "parses complemented with subscript: - -Boy<1>" $
+      parseStatement "- -Boy<1> +Lover<1,2>"
         `shouldBe` Right
           (mkStmt
             [ SignedTerm (Fixed Minus) (Atomic (mkCompTerm "Boy")) [1],
@@ -252,6 +253,51 @@ parserSpec = describe "Tfl.Parser" $ do
     it "parses algebraic statement with term hole" $
       parseStatementH "-S ?"
         `shouldBe` Right (StmtH [ConcreteSTH (mkST (Fixed Minus) "S"), HoleSTH])
+
+    it "parses a leading signed-term hole" $
+      parseStatementH "? +P"
+        `shouldBe` Right (StmtH [HoleSTH, ConcreteSTH (mkST (Fixed Plus) "P")])
+
+    it "parses an algebraic term hole with a known sign and positions" $
+      parseStatementH "-S +?<1,2>"
+        `shouldBe` Right
+          ( StmtH
+              [ ConcreteSTH (mkST (Fixed Minus) "S"),
+                OpenSTH (Fixed Plus) (TermHole (HoleSite (SrcPos 1 5) AlgebraicHole)) (PositionsH [KnownPos 1, KnownPos 2])
+              ]
+          )
+
+    it "parses English term holes in subject and predicate" $
+      parseStatementH "some ? is not ?"
+        `shouldBe` Right
+          ( StmtH
+              [ OpenSTH (Fixed Plus) (TermHole (HoleSite (SrcPos 1 6) EnglishHole)) (PositionsH []),
+                OpenSTH (Fixed Minus) (TermHole (HoleSite (SrcPos 1 15) EnglishHole)) (PositionsH [])
+              ]
+          )
+
+    it "parses an English term hole as a relational object" $
+      parseStatementH "every Boy is Love-of some ?"
+        `shouldBe` Right
+          ( StmtH
+              [ ConcreteSTH (SignedTerm (Fixed Minus) (Atomic (mkTerm "Boy")) [1]),
+                ConcreteSTH (SignedTerm (Fixed Plus) (Atomic (mkTerm "Love")) [1, 2]),
+                OpenSTH (Fixed Plus) (TermHole (HoleSite (SrcPos 1 27) EnglishHole)) (PositionsH [KnownPos 2])
+              ]
+          )
+
+    it "parses subscript holes: one index, the whole list, and with a term hole" $
+      parseStatementH "+Love<1,?> +Girl<?> +?<?>"
+        `shouldBe` Right
+          ( StmtH
+              [ OpenSTH (Fixed Plus) (KnownTerm (Atomic (mkTerm "Love"))) (PositionsH [KnownPos 1, PosHole (SrcPos 1 9)]),
+                OpenSTH (Fixed Plus) (KnownTerm (Atomic (mkTerm "Girl"))) (AllPositionsHole (SrcPos 1 18)),
+                OpenSTH (Fixed Plus) (TermHole (HoleSite (SrcPos 1 22) AlgebraicHole)) (AllPositionsHole (SrcPos 1 24))
+              ]
+          )
+
+    it "rejects a hole in a concrete statement" $
+      parseStatement "every ? is P" `shouldSatisfy` isLeft
 
     it "parses English statement as concrete in hole mode" $
       parseStatementH "every S is P"
@@ -472,9 +518,9 @@ prettySpec = describe "Tfl.Pretty" $ do
     it "renders O: + S - P" $
       prettyStatement (stmtO "S" "P") `shouldBe` "+ S - P"
 
-    it "renders complemented: - non-S + P" $
+    it "renders complemented: - -S + P" $
       prettyStatement (mkStmt [SignedTerm (Fixed Minus) (Atomic (mkCompTerm "S")) [], mkST (Fixed Plus) "P"])
-        `shouldBe` "- non-S + P"
+        `shouldBe` "- -S + P"
 
     it "renders wild: * Socrates + P" $
       prettyStatement (mkStmt [mkST Wild "Socrates", mkST (Fixed Plus) "P"])
@@ -777,23 +823,21 @@ checkSpec = describe "Tfl.Check" $ do
         Left err -> expectationFailure (T.unpack err)
 
     it "resolves @ref obv" $
-      -- A proves -S +P. obv(-S +P) = -S -non-P.
-      -- B: @A obv gives -S -non-P. Second premise: +non-P +Q (cancel non-P). ∴ -S +Q? No.
-      -- Actually: obv(-S +P) = -S -non-P. Terms: -S, -non-P.
-      -- Second premise needs +non-P to cancel. Use: +non-P +Q.
-      -- Uncancelled: -S (prem0) and +Q (prem1). Concl: +Q -S? No, -S +Q.
-      case parseDocument "proof A\n-M +P\n-S +M\n∴ -S +P\n\nproof B\n@A obv\n+non-P +Q\n∴ -S +Q\n" of
+      -- A proves -S +P. obv(-S +P) = -S --P.
+      -- B: @A obv gives -S --P. Second premise: +-P +Q (cancel -P). ∴ -S +Q.
+      -- Uncancelled: -S (prem0) and +Q (prem1). Concl: -S +Q.
+      case parseDocument "proof A\n-M +P\n-S +M\n∴ -S +P\n\nproof B\n@A obv\n+-P +Q\n∴ -S +Q\n" of
         Right doc -> do
           let result = checkDocument (ExternalContext Map.empty) doc
           noErrors result `shouldBe` []
         Left err -> expectationFailure (T.unpack err)
 
     it "resolves @ref contra on A statement" $
-      -- A proves -S +P (A). contra: SignedTerm (sign +P) (non-P), SignedTerm (sign -S) (non-S)
-      -- = +non-P -non-S.
-      -- B: @A contra gives +non-P -non-S. Second premise: +non-S +Q (cancel non-S).
-      -- Uncancelled: +non-P (prem0), +Q (prem1). Concl: +non-P +Q.
-      case parseDocument "proof A\n-M +P\n-S +M\n∴ -S +P\n\nproof B\n@A contra\n+non-S +Q\n∴ +non-P +Q\n" of
+      -- A proves -S +P (A). contra flips all signs and complements all terms:
+      -- = +-P --S.
+      -- B: @A contra gives +-P --S. Second premise: +-S +Q (cancel -S).
+      -- Uncancelled: +-P (prem0), +Q (prem1). Concl: +-P +Q.
+      case parseDocument "proof A\n-M +P\n-S +M\n∴ -S +P\n\nproof B\n@A contra\n+-S +Q\n∴ +-P +Q\n" of
         Right doc -> do
           let result = checkDocument (ExternalContext Map.empty) doc
           noErrors result `shouldBe` []
@@ -849,6 +893,67 @@ checkSpec = describe "Tfl.Check" $ do
           checkDiagnostics result `shouldSatisfy`
             any (\d -> "Solved premise" `T.isInfixOf` diagMessage d)
           checkHoleFills result `shouldSatisfy` (not . null)
+        Left err -> expectationFailure (T.unpack err)
+
+    let fillsOf src = case parseDocument src of
+          Right doc ->
+            [ (holeFillLabel f, [(fillEditStart e, fillEditEnd e, fillEditText e) | e <- holeFillEdits f])
+              | f <- checkHoleFills (checkDocument (ExternalContext Map.empty) doc)
+            ]
+          Left err -> error (T.unpack err)
+
+    it "solves an algebraic term hole in a premise" $
+      fillsOf "proof A\n-M +P\n-S +?\n∴ -S +P\n"
+        `shouldBe` [("? = M", [(SrcPos 3 5, SrcPos 3 6, "M")])]
+
+    it "solves several term holes together" $
+      fillsOf "proof A\n-? +P\n-S +M\n∴ -S +?\n"
+        `shouldBe` [ ( "? = M, ? = P",
+                       [(SrcPos 2 2, SrcPos 2 3, "M"), (SrcPos 4 7, SrcPos 4 8, "P")]
+                     )
+                   ]
+
+    it "solves English term holes and renders complements with non-" $
+      fillsOf "proof A\nevery non-M is P\nevery S is ?\n∴ every S is P\n"
+        `shouldBe` [("? = non-M", [(SrcPos 3 12, SrcPos 3 13, "non-M")])]
+
+    it "keeps a complemented fill of -? from becoming a comment" $
+      fillsOf "proof A\n-? +P\n-S + -M\n∴ -S +P\n"
+        `shouldBe` [("? = -M", [(SrcPos 2 2, SrcPos 2 3, " -M")])]
+
+    it "fills a relational hole only with terms at the same positions" $
+      fillsOf "proof A\n-Boy<1> +Love<1,2> +Girl<2>\n-Girl<2> +?<2>\n∴ -Boy<1> +Love<1,2> +Woman<2>\n"
+        `shouldBe` [("? = Woman", [(SrcPos 3 11, SrcPos 3 12, "Woman")])]
+
+    it "solves subscript holes from the other occurrences of the term" $
+      fillsOf "proof A\n-Boy<1> +Love<1,?> +Girl<?>\n-Girl<2> +Woman<2>\n∴ -Boy<1> +Love<1,2> +Woman<2>\n"
+        `shouldBe` [ ( "? = 2, ? = 2",
+                       [(SrcPos 2 17, SrcPos 2 18, "2"), (SrcPos 2 26, SrcPos 2 27, "2")]
+                     )
+                   ]
+
+    it "fills a whole subscript list" $
+      fillsOf "proof A\n-Boy<1> +Love<?> +Girl<2>\n-Girl<2> +Woman<2>\n∴ -Boy<1> +Love<1,2> +Woman<2>\n"
+        `shouldBe` [("? = 1,2", [(SrcPos 2 15, SrcPos 2 16, "1,2")])]
+
+    it "solves a term hole with unknown subscripts" $
+      fillsOf "proof A\n-Boy<1> +Love<1,2> +Girl<2>\n-Girl<2> +?<?>\n∴ -Boy<1> +Love<1,2> +Woman<2>\n"
+        `shouldBe` [ ( "? = Woman, ? = 2",
+                       [(SrcPos 3 11, SrcPos 3 12, "Woman"), (SrcPos 3 13, SrcPos 3 14, "2")]
+                     )
+                   ]
+
+    it "does not fill an unsubscripted term hole with a subscripted term" $
+      fillsOf "proof A\n-Boy<1> +Love<1,2> +Girl<2>\n-Girl<2> +?\n∴ -Boy<1> +Love<1,2> +Woman<2>\n"
+        `shouldBe` []
+
+    it "reports when no term fills the holes" $
+      case parseDocument "proof A\n-M +P\n+S +?\n∴ -S +P\n" of
+        Right doc -> do
+          let result = checkDocument (ExternalContext Map.empty) doc
+          checkHoleFills result `shouldBe` []
+          map diagMessage (checkDiagnostics result)
+            `shouldSatisfy` any ("No solution" `T.isPrefixOf`)
         Left err -> expectationFailure (T.unpack err)
 
   describe "Definition items" $ do
@@ -922,7 +1027,7 @@ relationalSpec = describe "Relational terms" $ do
           positions (sts !! 0) `shouldBe` [1]
           positions (sts !! 1) `shouldBe` [1, 2]
           positions (sts !! 2) `shouldBe` [2]
-          termName (term (sts !! 1)) `shouldBe` "Love"
+          termBaseName (term (sts !! 1)) `shouldBe` "Love"
         Left err -> expectationFailure (T.unpack err)
 
     it "parses passive relational: some Girl is Love-by every Boy" $
@@ -932,7 +1037,7 @@ relationalSpec = describe "Relational terms" $ do
           positions (sts !! 0) `shouldBe` [2]  -- passive: subj gets pos 2
           positions (sts !! 1) `shouldBe` [1, 2]
           positions (sts !! 2) `shouldBe` [1]  -- passive: obj gets pos 1
-          termName (term (sts !! 1)) `shouldBe` "Love"
+          termBaseName (term (sts !! 1)) `shouldBe` "Love"
         Left err -> expectationFailure (T.unpack err)
 
     it "falls back to monadic for non-relational terms" $
@@ -982,8 +1087,8 @@ relationalSpec = describe "Relational terms" $ do
         Right _ -> expectationFailure "expected 2 terms"
         Left err -> expectationFailure (T.unpack err)
 
-    it "parses -(non-A + non-B)" $ do
-      case parseStatement "-S -(non-Farmer + non-Gentleman)" of
+    it "parses -(-A + -B)" $ do
+      case parseStatement "-S -(-Farmer + -Gentleman)" of
         Right (Statement [_, st]) -> do
           sign st `shouldBe` Fixed Minus
           termExpr st `shouldBe` Compound [SignedTerm (Fixed Plus) (Atomic (mkCompTerm "Farmer")) [], SignedTerm (Fixed Plus) (Atomic (mkCompTerm "Gentleman")) []]

@@ -23,17 +23,29 @@ module Organon.Tfl.Check
   )
 where
 
+import Data.List (nub, transpose)
 import Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import Data.Text (Text)
 import qualified Data.Text as T
 import Organon.Tfl.Document
-import Organon.Tfl.Hole (SignedTermH (..), StatementH (..))
+import Organon.Tfl.Hole
+  ( Filling (..),
+    HoleSite (..),
+    HoleSolution (..),
+    HoleSyntax (..),
+    InferenceH (InfH),
+    SignedTermH (..),
+    StatementH (..),
+    solveHoles,
+  )
 import Organon.Tfl.Pretty
   ( prettyCancellation,
     prettySignedTerm,
     prettyStatement,
     prettyStatementEnglish,
+    prettyTerm,
+    prettyTermEnglish,
   )
 import Organon.Tfl.Types
 import Organon.Tfl.Validity
@@ -174,10 +186,11 @@ checkDocument ext doc =
             Left (newDiags, newFills) ->
               go rl opens ctx locs
                 acc
-                  { accDiags = newDiags ++ accDiags acc,
+                  { -- The accumulators are reversed at the end.
+                    accDiags = reverse newDiags ++ accDiags acc,
                     accHovers = refHovers ++ accHovers acc,
                     accDefs = refDefs ++ accDefs acc,
-                    accFills = newFills ++ accFills acc
+                    accFills = reverse newFills ++ accFills acc
                   }
                 rest
             Right checked ->
@@ -220,69 +233,120 @@ checkProofBlock ext opens ctx block =
     Left diags -> Left (diags, [])
     Right resolved ->
       let conclH = locValue (proofConclusion block)
-       in case (allConcrete resolved, fromConcreteH conclH) of
-            (Just stmts, Just concl) ->
-              -- All concrete: validate.
-              let inf = Inference stmts concl
-               in case validate inf of
-                    Valid cancel ->
-                      Right (CheckedProof (locValue (proofName block)) inf cancel)
-                    Invalid cancel errs ->
-                      let s = locStart (proofConclusion block)
-                          e = locEnd (proofConclusion block)
-                          diags = map (Diagnostic s e Error) errs
-                       in Left (diags, [])
-            (Just stmts, Nothing) ->
-              -- Premises concrete, conclusion has holes: solve by computing
-              -- uncancelled terms from premises.
-              let cancel = cancellation stmts
-                  uncancelledSTs = map snd (uncancelled cancel)
-                  solvedConcl = Statement uncancelledSTs
-                  conclLoc = proofConclusion block
-                  fill =
-                    HoleFill
-                      { holeFillEdits =
-                          [HoleFillEdit (locStart conclLoc) (locEnd conclLoc) (prettyStatement solvedConcl)],
-                        holeFillLabel = prettyStatement solvedConcl
-                      }
-                  diag =
-                    Diagnostic
-                      (locStart conclLoc)
-                      (locEnd conclLoc)
-                      Warning
-                      ("Solved conclusion: " <> prettyStatement solvedConcl)
-               in Left ([diag], [fill])
-            _ ->
-              -- Check for exactly one whole-statement hole with concrete conclusion.
-              case fromConcreteH conclH of
-                Just concl ->
-                  let (holes, concretes) = partitionHoles (zip resolved (proofPremises block))
-                   in case holes of
-                        [(_, holeLoc)] | length concretes == length resolved - 1 ->
-                          case solvePremiseHole (map fst concretes) concl of
-                            Just solved ->
-                              let s = locStart holeLoc
-                                  e = locEnd holeLoc
-                                  fill =
-                                    HoleFill
-                                      { holeFillEdits = [HoleFillEdit s e (prettyStatement solved)],
-                                        holeFillLabel = prettyStatement solved
-                                      }
-                                  diag = Diagnostic s e Warning ("Solved premise: " <> prettyStatement solved)
-                               in Left ([diag], [fill])
-                            Nothing -> cantValidate
-                        _ -> cantValidate
-                Nothing -> cantValidate
-              where
-                cantValidate =
-                  let s = locStart (proofName block)
-                      e = locEnd (proofName block)
-                   in Left
-                        ( [ Diagnostic s e Warning
-                              "Cannot validate: premises contain holes"
-                          ],
-                          []
-                        )
+       in case solveHoles (InfH resolved conclH) of
+            Just solutions -> Left (solvedHoleFills block solutions)
+            Nothing -> checkResolved block resolved conclH
+
+-- | Diagnostics and code actions for a proof whose only holes are term
+-- and subscript holes: one code action per solution and one diagnostic
+-- per hole.
+solvedHoleFills :: ProofBlock -> [HoleSolution] -> ([Diagnostic], [HoleFill])
+solvedHoleFills block [] =
+  let name = proofName block
+   in ( [ Diagnostic
+            (locStart name)
+            (locEnd name)
+            Warning
+            "No solution: nothing in this proof fills the holes to give a valid inference"
+        ],
+        []
+      )
+solvedHoleFills _ solutions = (diags, fills)
+  where
+    fills =
+      [ HoleFill
+          [HoleFillEdit (fillingPos f) (fillingEnd f) (render f) | f <- solFillings sol]
+          (T.intercalate ", " ["? = " <> T.strip (render f) | f <- solFillings sol])
+        | sol <- solutions
+      ]
+    -- One diagnostic per hole, listing the values it takes across solutions.
+    diags =
+      [ Diagnostic (fillingPos f) (fillingEnd f) Warning (kind f <> T.intercalate " | " values)
+        | perHole@(f : _) <- transpose (map solFillings solutions),
+          let values = nub (map (T.strip . render) perHole)
+      ]
+    fillingPos (TermFilling site _) = holePos site
+    fillingPos (PositionFilling at _) = at
+    fillingEnd f = let SrcPos l c = fillingPos f in SrcPos l (c + 1)
+    kind (TermFilling _ _) = "Solved term: "
+    kind (PositionFilling _ _) = "Solved subscript: "
+    render (PositionFilling _ ps) = T.intercalate "," (map showInt ps)
+    render (TermFilling site t) = case holeSyntax site of
+      EnglishHole -> prettyTermEnglish t
+      -- The space keeps a fill of @-?@ with @-P@ from reading as a @--@ comment.
+      AlgebraicHole | isComplemented t -> " " <> prettyTerm t
+      AlgebraicHole -> prettyTerm t
+
+-- | Check a proof with resolved premises and no solvable term or subscript holes.
+checkResolved ::
+  ProofBlock ->
+  [StatementH] ->
+  StatementH ->
+  Either ([Diagnostic], [HoleFill]) CheckedProof
+checkResolved block resolved conclH =
+  case (allConcrete resolved, fromConcreteH conclH) of
+    (Just stmts, Just concl) ->
+      -- All concrete: validate.
+      let inf = Inference stmts concl
+       in case validate inf of
+            Valid cancel ->
+              Right (CheckedProof (locValue (proofName block)) inf cancel)
+            Invalid cancel errs ->
+              let s = locStart (proofConclusion block)
+                  e = locEnd (proofConclusion block)
+                  diags = map (Diagnostic s e Error) errs
+               in Left (diags, [])
+    (Just stmts, Nothing) ->
+      -- Premises concrete, conclusion has holes: solve by computing
+      -- uncancelled terms from premises.
+      let cancel = cancellation stmts
+          uncancelledSTs = map snd (uncancelled cancel)
+          solvedConcl = Statement uncancelledSTs
+          conclLoc = proofConclusion block
+          fill =
+            HoleFill
+              { holeFillEdits =
+                  [HoleFillEdit (locStart conclLoc) (locEnd conclLoc) (prettyStatement solvedConcl)],
+                holeFillLabel = prettyStatement solvedConcl
+              }
+          diag =
+            Diagnostic
+              (locStart conclLoc)
+              (locEnd conclLoc)
+              Warning
+              ("Solved conclusion: " <> prettyStatement solvedConcl)
+       in Left ([diag], [fill])
+    _ ->
+      -- Check for exactly one whole-statement hole with concrete conclusion.
+      case fromConcreteH conclH of
+        Just concl ->
+          let (holes, concretes) = partitionHoles (zip resolved (proofPremises block))
+           in case holes of
+                [(_, holeLoc)] | length concretes == length resolved - 1 ->
+                  case solvePremiseHole (map fst concretes) concl of
+                    Just solved ->
+                      let s = locStart holeLoc
+                          e = locEnd holeLoc
+                          fill =
+                            HoleFill
+                              { holeFillEdits = [HoleFillEdit s e (prettyStatement solved)],
+                                holeFillLabel = prettyStatement solved
+                              }
+                          diag = Diagnostic s e Warning ("Solved premise: " <> prettyStatement solved)
+                       in Left ([diag], [fill])
+                    Nothing -> cantValidate
+                _ -> cantValidate
+        Nothing -> cantValidate
+      where
+        cantValidate =
+          let s = locStart (proofName block)
+              e = locEnd (proofName block)
+           in Left
+                ( [ Diagnostic s e Warning
+                      "Cannot validate: premises contain holes"
+                  ],
+                  []
+                )
 
 -- | Try to extract all concrete statements from resolved premises.
 allConcrete :: [StatementH] -> Maybe [Statement]
@@ -539,11 +603,11 @@ flipWildSign :: WildSign -> WildSign
 flipWildSign (Fixed s) = Fixed (flipSign s)
 flipWildSign Wild = Wild
 
--- | Toggle a term expression's complement flag.
--- For atomic terms, toggles the complemented flag.
+-- | Toggle a term expression's complement.
+-- For atomic terms, wraps in one layer of complementation.
 -- For compound terms, complements each sub-term.
 complementTermExpr :: TermExpr -> TermExpr
-complementTermExpr (Atomic t) = Atomic (t {complemented = not (complemented t)})
+complementTermExpr (Atomic t) = Atomic (TermComp t)
 complementTermExpr (Compound sts) =
   Compound [st {termExpr = complementTermExpr (termExpr st)} | st <- sts]
 

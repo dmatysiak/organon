@@ -1,10 +1,17 @@
 // Term tree — SVG visualization of TFL cancellation
 
-import { Sign, term, type TermExpr, termExprEq } from "./types";
+import {
+  Sign,
+  term,
+  isComplemented,
+  termBaseName,
+  type TermExpr,
+  termExprEq,
+} from "./types";
 import type { SignedTerm, Statement, Inference } from "./types";
 import type { Cancellation, CancelledPair, ValidationResult } from "./validity";
 import { cancellation, validate } from "./validity";
-import { prettySignedTerm } from "./pretty";
+import { prettySignedTerm, prettyTerm } from "./pretty";
 
 // ---------------------------------------------------------------------------
 // Data model
@@ -487,7 +494,7 @@ export function renderTreeInteractive(tree: TreeData): HTMLElement {
       const sign =
         st.sign.tag === "Wild" ? "*" : st.sign.sign === Sign.Plus ? "+" : "-";
       const comp =
-        st.termExpr.tag === "Atomic" && st.termExpr.term.complemented
+        st.termExpr.tag === "Atomic" && isComplemented(st.termExpr.term)
           ? " (complemented)"
           : "";
       const pos =
@@ -495,7 +502,9 @@ export function renderTreeInteractive(tree: TreeData): HTMLElement {
           ? `\nPositions: <${st.positions.join(",")}>`
           : "";
       const termLabel =
-        st.termExpr.tag === "Atomic" ? st.termExpr.term.termName : "(compound)";
+        st.termExpr.tag === "Atomic"
+          ? prettyTerm(st.termExpr.term)
+          : "(compound)";
       const status = n.cancelled ? "Cancelled" : "Uncancelled";
       tooltip.textContent =
         `${sign}${termLabel}${comp}${pos}\n` +

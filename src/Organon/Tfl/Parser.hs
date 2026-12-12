@@ -1,6 +1,7 @@
 module Organon.Tfl.Parser
   ( -- * Parser type
     Parser,
+    getPos,
 
     -- * Whitespace
     sc,
@@ -32,7 +33,7 @@ module Organon.Tfl.Parser
     parseStatement,
     parseInference,
 
-    -- * Hole-aware parsers (stubs)
+    -- * Hole-aware parsers
     signedTermHP,
     statementHP,
     inferenceHP,
@@ -44,8 +45,18 @@ where
 import Control.Monad (void)
 import Data.Text (Text)
 import qualified Data.Text as T
-import Data.Void (Void)
-import Organon.Tfl.Hole (InferenceH (..), SignedTermH (..), StatementH (..))
+import Data.Void (Void, absurd)
+import Organon.Common.Types (SrcPos (..))
+import Organon.Tfl.Hole
+  ( HoleSite (..),
+    HoleSyntax (..),
+    InferenceH (..),
+    PosH (..),
+    PositionsH (..),
+    SignedTermH (..),
+    StatementH (..),
+    TermH (..),
+  )
 import Organon.Tfl.Types
 import Text.Megaparsec
 import Text.Megaparsec.Char
@@ -57,6 +68,12 @@ import qualified Text.Megaparsec.Char.Lexer as L
 
 -- | Megaparsec parser over 'Text' input.
 type Parser = Parsec Void Text
+
+-- | Current source position (1-indexed line and column).
+getPos :: Parser SrcPos
+getPos = do
+  sp <- getSourcePos
+  pure (SrcPos (unPos (sourceLine sp)) (unPos (sourceColumn sp)))
 
 -- | Line comment starting with @--@.
 lineComment :: Parser ()
@@ -109,13 +126,17 @@ isTflTermChar c =
     && c /= '('
     && c /= ')'
 
--- | Parse a TFL term: optional @non-@ prefix followed by a term name.
--- In algebraic mode, @non-@ is glued to the term with no whitespace.
+-- | Parse a TFL term in algebraic mode. Terms are recursive:
+--   term ::= '-' term | name
+-- A leading @-@ marks complementation; the base case is a bare name.
 tflTermP :: Parser Term
 tflTermP = do
-  comp <- option False (True <$ string "non-")
-  name <- takeWhile1P (Just "term character") isTflTermChar
-  pure (Term name comp)
+  isComp <- option False (True <$ char '-')
+  if isComp
+    then TermComp <$> tflTermP
+    else do
+      name <- takeWhile1P (Just "term character") isTflTermChar
+      pure (TermName name)
 
 -- | Parse optional positional subscripts: @\<1\>@, @\<1,2\>@, etc.
 -- Returns an empty list if no subscripts are present.
@@ -144,15 +165,17 @@ signCharP =
 
 -- | Parse an algebraic signed term: sign character followed by a term
 -- or a compound group @(A + B)@, with optional positional subscripts.
--- Examples: @+P@, @- S@, @*Socrates@, @-non-P@, @+ Lover\<1,2\>@, @- Boy\<1\>@,
--- @+(Farmer + Gentleman)@, @-(non-A + non-B)@.
+-- Terms are recursively defined: @-@ before a term marks complementation.
+-- Examples: @+P@, @- S@, @*Socrates@, @- -P@ (complement), @+ Lover\<1,2\>@,
+-- @+(Farmer + Gentleman)@, @-(-A + -B)@.
 algebraicSignedTermP :: Parser SignedTerm
-algebraicSignedTermP = lexeme $ do
-  s <- signCharP
-  hspace
-  te <- try compoundTermExprP <|> (Atomic <$> tflTermP)
-  ps <- positionsP
-  pure (SignedTerm s te ps)
+algebraicSignedTermP =
+  lexeme (SignedTerm <$> signCharP <* hspace <*> termExprP <*> positionsP)
+
+-- | Parse the term expression of an algebraic signed term: a compound
+-- group or an atomic term.
+termExprP :: Parser TermExpr
+termExprP = try compoundTermExprP <|> (Atomic <$> tflTermP)
 
 -- | Parse a compound term expression: @(A + B)@ where A and B are
 -- signed terms (possibly themselves compound). The @+@ separator
@@ -211,13 +234,27 @@ algebraicInferenceP = do
 -- Regimented English syntax
 -- ---------------------------------------------------------------------------
 
--- | Parse a term in English mode: optional @non-@ prefix (with whitespace
+-- | Parse a term in English mode: recursive @non-@ prefix (with whitespace
 -- handling) followed by a term name, consumed as a lexeme.
 englishTermP :: Parser Term
 englishTermP = do
-  comp <- option False (True <$ symbol "non-")
-  name <- lexeme (takeWhile1P (Just "term character") isTflTermChar)
-  pure (Term name comp)
+  isComp <- option False (True <$ symbol "non-")
+  if isComp
+    then TermComp <$> englishTermP
+    else do
+      name <- lexeme (takeWhile1P (Just "term character") isTflTermChar)
+      pure (TermName name)
+
+-- | A term position in an English statement: a term, or a hole of type @h@.
+-- Concrete parsing uses @h ~ 'Void'@, so holes cannot occur.
+type EngTerm h = Either h Term
+
+-- | A parsed signed term, or a term hole with its sign and positions.
+type Slot h = Either (h, WildSign, [Int]) SignedTerm
+
+slot :: WildSign -> Either h TermExpr -> [Int] -> Slot h
+slot s (Right te) ps = Right (SignedTerm s te ps)
+slot s (Left h) ps = Left (h, s, ps)
 
 -- | Parse a regimented English statement.
 -- Desugars quantified forms to signed term pairs:
@@ -230,75 +267,76 @@ englishTermP = do
 --   * @* T is not P@     → @*T −P@
 englishStatementP :: Parser Statement
 englishStatementP =
-  choice
-    [ try englishEvery,
-      try englishNo,
-      try englishSome,
-      englishWild
-    ]
+  Statement . map (either (\(h, _, _) -> absurd h) id)
+    <$> englishSlotsP (Right <$> englishTermP)
 
--- | Try to parse a relational predicate after @is@: @Name-of@ (active)
--- or @Name-by@ (passive), followed by a quantified object term.
--- Returns Nothing if neither suffix is found, leaving the caller to
--- fall back to monadic parsing.
-relationalAfterIs ::
-  WildSign ->
-  Term ->
-  Parser (Maybe Statement)
-relationalAfterIs subjSign subj = do
-  -- Parse the relation name (stops before '-' since '-' is not isTflTermChar)
-  relName <- lookAhead (takeWhile1P (Just "term character") isTflTermChar)
-  -- Check for -of (active) or -by (passive) suffix
-  let tryOf = do
-        _ <- takeWhile1P Nothing isTflTermChar  -- consume relName
-        _ <- string "-of"
-        sc
-        (objSign, obj) <- quantifiedTermP
-        pure $ Statement
-          [ SignedTerm subjSign (Atomic subj) [1]
-          , SignedTerm (Fixed Plus) (Atomic (Term relName False)) [1, 2]
-          , SignedTerm objSign (Atomic obj) [2]
-          ]
-      tryBy = do
-        _ <- takeWhile1P Nothing isTflTermChar  -- consume relName
-        _ <- string "-by"
-        sc
-        (objSign, obj) <- quantifiedTermP
-        -- Passive: subject pos 2, object pos 1
-        pure $ Statement
-          [ SignedTerm subjSign (Atomic subj) [2]
-          , SignedTerm (Fixed Plus) (Atomic (Term relName False)) [1, 2]
-          , SignedTerm objSign (Atomic obj) [1]
-          ]
-  (Just <$> try tryOf) <|> (Just <$> try tryBy) <|> pure Nothing
+-- | Parse a regimented English statement in which the subject, an atomic
+-- predicate or a relational object may be a term hole (@?@).
+englishStatementHP :: Parser StatementH
+englishStatementHP =
+  StmtH . map (either (\(site, s, ps) -> OpenSTH s (TermHole site) (PositionsH (map KnownPos ps))) ConcreteSTH)
+    <$> englishSlotsP (Left <$> lexeme (holeSiteP EnglishHole) <|> Right <$> englishTermP)
+
+-- | Parse an English statement, given the parser for its term positions.
+englishSlotsP :: Parser (EngTerm h) -> Parser [Slot h]
+englishSlotsP termP = do
+  (subjSign, predSign, allowNot) <-
+    choice
+      [ (Fixed Minus, Plus, False) <$ symbol "every",
+        (Fixed Minus, Minus, False) <$ symbol "no",
+        (Fixed Plus, Plus, True) <$ symbol "some",
+        (Wild, Plus, True) <$ lexeme (char '*')
+      ]
+  subj <- termP
+  _ <- symbol "is"
+  try (relationalP termP subjSign subj) <|> monadicP subjSign subj predSign allowNot
+  where
+    monadicP subjSign subj predSign allowNot = do
+      neg <- if allowNot then option False (True <$ symbol "not") else pure False
+      (pSign, pExpr) <-
+        if neg then englishNegatedPredicateP termP else englishPredicateP termP predSign
+      pure [slot subjSign (Atomic <$> subj) [], slot (Fixed pSign) pExpr []]
+
+-- | Parse a relational predicate after @is@: @Name-of@ (active) or
+-- @Name-by@ (passive), followed by a quantified object term.
+relationalP :: Parser (EngTerm h) -> WildSign -> EngTerm h -> Parser [Slot h]
+relationalP termP subjSign subj = do
+  -- The relation name stops before '-' since '-' is not isTflTermChar.
+  relName <- takeWhile1P (Just "term character") isTflTermChar
+  -- Active: subject pos 1, object pos 2. Passive: the reverse.
+  (subjPos, objPos) <- ([1], [2]) <$ string "-of" <|> ([2], [1]) <$ string "-by"
+  sc
+  (objSign, obj) <- quantifiedTermP termP
+  pure
+    [ slot subjSign (Atomic <$> subj) subjPos,
+      Right (SignedTerm (Fixed Plus) (Atomic (TermName relName)) [1, 2]),
+      slot objSign (Atomic <$> obj) objPos
+    ]
 
 -- | Parse a quantified term: @every@, @no@, @some@, @*@ followed by a term.
 -- Returns the sign and the term.
-quantifiedTermP :: Parser (WildSign, Term)
-quantifiedTermP =
+quantifiedTermP :: Parser (EngTerm h) -> Parser (WildSign, EngTerm h)
+quantifiedTermP termP =
   choice
-    [ (Fixed Minus,) <$> (symbol "every" *> englishTermP),
-      (Fixed Minus,) <$> (symbol "no" *> englishTermP),
-      (Fixed Plus,) <$> (symbol "some" *> englishTermP),
-      (Wild,) <$> (lexeme (char '*') *> englishTermP)
+    [ (Fixed Minus,) <$> (symbol "every" *> termP),
+      (Fixed Minus,) <$> (symbol "no" *> termP),
+      (Fixed Plus,) <$> (symbol "some" *> termP),
+      (Wild,) <$> (lexeme (char '*') *> termP)
     ]
 
 -- | Parse an English predicate after @is@: either a compound conjunction
--- (@a Farmer and a Gentleman@) or a simple atomic term.
+-- (@Farmer and Gentleman@) or a simple atomic term.
 -- The default sign is used for atomic terms; compound terms always get
 -- a positive sign (the conjunction is affirmed).
-englishPredicateP :: Sign -> Parser (Sign, TermExpr)
-englishPredicateP defaultSign = try englishCompoundP <|> atomicFallback
-  where
-    atomicFallback = do
-      p <- englishTermP
-      pure (defaultSign, Atomic p)
+englishPredicateP :: Parser (EngTerm h) -> Sign -> Parser (Sign, Either h TermExpr)
+englishPredicateP termP defaultSign =
+  try (fmap Right <$> englishCompoundP) <|> ((defaultSign,) . fmap Atomic <$> termP)
 
 -- | Parse a negated predicate after @is not@.
 -- Handles @(both non-X and non-Y)@ for De Morgan disjunction,
 -- or falls back to a simple negated atomic term.
-englishNegatedPredicateP :: Parser (Sign, TermExpr)
-englishNegatedPredicateP = try demorgan <|> atomicFallback
+englishNegatedPredicateP :: Parser (EngTerm h) -> Parser (Sign, Either h TermExpr)
+englishNegatedPredicateP termP = try demorgan <|> ((Minus,) . fmap Atomic <$> termP)
   where
     demorgan = do
       _ <- symbol "("
@@ -307,70 +345,17 @@ englishNegatedPredicateP = try demorgan <|> atomicFallback
       rest <- some (symbol "and" *> englishTermP)
       _ <- symbol ")"
       let mkElem t = SignedTerm (Fixed Plus) (Atomic t) []
-      pure (Minus, Compound (map mkElem (first : rest)))
-    atomicFallback = do
-      p <- englishTermP
-      pure (Minus, Atomic p)
+      pure (Minus, Right (Compound (map mkElem (first : rest))))
 
--- | Parse an English compound conjunction: @a X and a Y@ (and optionally
--- more @and a Z@ elements). Each element is an English term (possibly
--- complemented with @non-@). The indefinite article @a@ is optional.
+-- | Parse an English compound conjunction: @X and Y@ (and optionally
+-- more @and Z@ elements). Each element is an English term (possibly
+-- complemented with @non-@).
 englishCompoundP :: Parser (Sign, TermExpr)
 englishCompoundP = do
   first <- englishTermP
   rest <- some (try (symbol "and" *> englishTermP))
   let mkElem t = SignedTerm (Fixed Plus) (Atomic t) []
   pure (Plus, Compound (map mkElem (first : rest)))
-
-englishEvery :: Parser Statement
-englishEvery = do
-  _ <- symbol "every"
-  s <- englishTermP
-  _ <- symbol "is"
-  mRel <- try (relationalAfterIs (Fixed Minus) s)
-  case mRel of
-    Just stmt -> pure stmt
-    Nothing -> do
-      (pSign, pExpr) <- englishPredicateP Plus
-      pure (Statement [SignedTerm (Fixed Minus) (Atomic s) [], SignedTerm (Fixed pSign) pExpr []])
-
-englishNo :: Parser Statement
-englishNo = do
-  _ <- symbol "no"
-  s <- englishTermP
-  _ <- symbol "is"
-  mRel <- try (relationalAfterIs (Fixed Minus) s)
-  case mRel of
-    Just stmt -> pure stmt
-    Nothing -> do
-      (pSign, pExpr) <- englishPredicateP Minus
-      pure (Statement [SignedTerm (Fixed Minus) (Atomic s) [], SignedTerm (Fixed pSign) pExpr []])
-
-englishSome :: Parser Statement
-englishSome = do
-  _ <- symbol "some"
-  s <- englishTermP
-  _ <- symbol "is"
-  mRel <- try (relationalAfterIs (Fixed Plus) s)
-  case mRel of
-    Just stmt -> pure stmt
-    Nothing -> do
-      neg <- option False (True <$ symbol "not")
-      (pSign, pExpr) <- if neg then englishNegatedPredicateP else englishPredicateP Plus
-      pure (Statement [SignedTerm (Fixed Plus) (Atomic s) [], SignedTerm (Fixed pSign) pExpr []])
-
-englishWild :: Parser Statement
-englishWild = do
-  _ <- lexeme (char '*')
-  t <- englishTermP
-  _ <- symbol "is"
-  mRel <- try (relationalAfterIs Wild t)
-  case mRel of
-    Just stmt -> pure stmt
-    Nothing -> do
-      neg <- option False (True <$ symbol "not")
-      (pSign, pExpr) <- if neg then englishNegatedPredicateP else englishPredicateP Plus
-      pure (Statement [SignedTerm Wild (Atomic t) [], SignedTerm (Fixed pSign) pExpr []])
 
 -- | Parse an English inference: English statements separated by
 -- 'separator', with optional @∴@ or @therefore@ before the conclusion.
@@ -393,7 +378,7 @@ englishInferenceP = do
 -- | Parse one or more statements (using the given statement parser)
 -- separated by 'separator', with an optional @∴@ or @therefore@ marker
 -- before the final statement.
-statementsWithConclusionP :: Parser Statement -> Parser [Statement]
+statementsWithConclusionP :: Parser a -> Parser [a]
 statementsWithConclusionP stmtP = do
   -- Try to parse the optional conclusion marker first
   hasConcMarker <- option False (True <$ (symbol "∴" <|> symbol "therefore"))
@@ -442,49 +427,68 @@ parseInference input =
     Right i -> Right i
 
 -- ---------------------------------------------------------------------------
--- Hole-aware parsers (stubs — expanded in Phase 6)
+-- Hole-aware parsers
 -- ---------------------------------------------------------------------------
 
--- | Parse a signed term or a hole marker (@?@).
--- Supports algebraic syntax; English is handled at the statement level.
+-- | Parse the @?@ of a term hole, recording where it sits.
+holeSiteP :: HoleSyntax -> Parser HoleSite
+holeSiteP syntax = flip HoleSite syntax <$> getPos <* char '?'
+
+-- | Parse subscripts that may hold holes: @\<1,?\>@ has one unknown
+-- index, @\<?\>@ stands for the whole list.
+positionsHP :: Parser PositionsH
+positionsHP =
+  option (PositionsH []) $
+    char '<'
+      *> ( try (AllPositionsHole <$> getPos <* char '?' <* char '>')
+             <|> (PositionsH <$> (posHP `sepBy1` char ',') <* char '>')
+         )
+  where
+    posHP = PosHole <$> getPos <* char '?' <|> KnownPos <$> L.decimal
+
+-- | Parse an algebraic signed term that may be a hole:
+--
+--   * @+ ?@, @- ?@, @* ?@, @+ ?\<1\>@ — sign known, term unknown;
+--   * @+ Love\<1,?\>@, @+ Girl\<?\>@ — sign and term known, subscripts unknown;
+--   * @+ ?\<?\>@ — sign known, term and subscripts unknown;
+--   * @?@ — sign and term both unknown.
 signedTermHP :: Parser SignedTermH
-signedTermHP = (HoleSTH <$ symbol "?") <|> (ConcreteSTH <$> algebraicSignedTermP)
+signedTermHP = lexeme (HoleSTH <$ char '?' <|> signed)
+  where
+    signed = do
+      s <- signCharP
+      hspace
+      t <- TermHole <$> holeSiteP AlgebraicHole <|> KnownTerm <$> termExprP
+      signedTermH s t <$> positionsHP
+    signedTermH s (KnownTerm te) (PositionsH phs)
+      | Just ps <- traverse knownPos phs = ConcreteSTH (SignedTerm s te ps)
+    signedTermH s t ps = OpenSTH s t ps
+    knownPos (KnownPos n) = Just n
+    knownPos (PosHole _) = Nothing
 
 -- | Parse a statement with possible holes, or a whole-statement hole.
--- Supports both algebraic (with holes) and English (concrete only) syntax.
+-- A lone @?@ is a whole-statement hole; @?@ among other terms is a
+-- signed-term hole.
 statementHP :: Parser StatementH
 statementHP =
-  try (WholeStmtH <$ symbol "?" <* notFollowedBy (satisfy isTflTermChar))
-    <|> try (englishToStmtH <$> englishStatementP)
+  try (WholeStmtH <$ symbol "?" <* lookAhead statementEnd)
+    <|> try englishStatementHP
     <|> (StmtH <$> some signedTermHP)
   where
-    englishToStmtH :: Statement -> StatementH
-    englishToStmtH (Statement sts) = StmtH (map ConcreteSTH sts)
+    statementEnd = void eol <|> void (char ';') <|> eof
 
 -- | Parse an inference with possible holes.
 inferenceHP :: Parser InferenceH
 inferenceHP = do
   first <- statementHP
   _ <- separator
-  rest <- holeStatementsWithConclusionP
+  rest <- statementsWithConclusionP statementHP
   let allStmts = first : rest
   pure
     InfH
       { premises = init allStmts,
         conclusion = last allStmts
       }
-  where
-    holeStatementsWithConclusionP :: Parser [StatementH]
-    holeStatementsWithConclusionP = do
-      hasConcMarker <- option False (True <$ (symbol "∴" <|> symbol "therefore"))
-      s <- statementHP
-      if hasConcMarker
-        then pure [s]
-        else do
-          more <- option Nothing (Just <$> (separator *> holeStatementsWithConclusionP))
-          case more of
-            Nothing -> pure [s]
-            Just rest' -> pure (s : rest')
 
 -- | Parse a statement (with possible holes) from text.
 parseStatementH :: Text -> Either Text StatementH

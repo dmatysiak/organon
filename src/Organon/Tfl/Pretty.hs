@@ -1,6 +1,7 @@
 module Organon.Tfl.Pretty
   ( -- * Term and sign rendering
     prettyTerm,
+    prettyTermEnglish,
     prettySign,
     prettyWildSign,
     prettySignedTerm,
@@ -31,10 +32,15 @@ import Organon.Tfl.Validity (CancelledPair (..), Cancellation (..), ValidationRe
 -- Term and sign rendering
 -- ---------------------------------------------------------------------------
 
--- | Render a term, prefixing @non-@ if complemented.
+-- | Render a term in algebraic form: @P@, @-P@, @--P@.
 prettyTerm :: Term -> Text
-prettyTerm (Term n False) = n
-prettyTerm (Term n True) = "non-" <> n
+prettyTerm (TermName n) = n
+prettyTerm (TermComp t) = "-" <> prettyTerm t
+
+-- | Render a term in English form: @P@, @non-P@, @non-non-P@.
+prettyTermEnglish :: Term -> Text
+prettyTermEnglish (TermName n) = n
+prettyTermEnglish (TermComp t) = "non-" <> prettyTermEnglish t
 
 -- | Render a sign as its algebraic symbol.
 prettySign :: Sign -> Text
@@ -85,22 +91,22 @@ prettyStatement (Statement sts) =
 -- Falls back to algebraic form for statements that don't match any pattern.
 prettyStatementEnglish :: RelLexicon -> Statement -> Text
 prettyStatementEnglish _ (Statement [SignedTerm (Fixed Minus) (Atomic s) [], SignedTerm (Fixed Plus) (Atomic p) []]) =
-  "every " <> prettyTerm s <> " is " <> prettyTerm p
+  "every " <> prettyTermEnglish s <> " is " <> prettyTermEnglish p
 prettyStatementEnglish _ (Statement [SignedTerm (Fixed Minus) (Atomic s) [], SignedTerm (Fixed Minus) (Atomic p) []]) =
-  "no " <> prettyTerm s <> " is " <> prettyTerm p
+  "no " <> prettyTermEnglish s <> " is " <> prettyTermEnglish p
 prettyStatementEnglish _ (Statement [SignedTerm (Fixed Plus) (Atomic s) [], SignedTerm (Fixed Plus) (Atomic p) []]) =
-  "some " <> prettyTerm s <> " is " <> prettyTerm p
+  "some " <> prettyTermEnglish s <> " is " <> prettyTermEnglish p
 prettyStatementEnglish _ (Statement [SignedTerm (Fixed Plus) (Atomic s) [], SignedTerm (Fixed Minus) (Atomic p) []]) =
-  "some " <> prettyTerm s <> " is not " <> prettyTerm p
+  "some " <> prettyTermEnglish s <> " is not " <> prettyTermEnglish p
 prettyStatementEnglish _ (Statement [SignedTerm Wild (Atomic t) [], SignedTerm (Fixed Plus) (Atomic p) []]) =
-  "* " <> prettyTerm t <> " is " <> prettyTerm p
+  "* " <> prettyTermEnglish t <> " is " <> prettyTermEnglish p
 prettyStatementEnglish _ (Statement [SignedTerm Wild (Atomic t) [], SignedTerm (Fixed Minus) (Atomic p) []]) =
-  "* " <> prettyTerm t <> " is not " <> prettyTerm p
+  "* " <> prettyTermEnglish t <> " is not " <> prettyTermEnglish p
 -- Compound predicates
 prettyStatementEnglish _ (Statement [SignedTerm ws (Atomic s) [], SignedTerm (Fixed Plus) (Compound sts) []]) =
-  prettyEnglishQuantifier ws <> prettyTerm s <> " is " <> prettyCompoundEnglish sts
+  prettyEnglishQuantifier ws <> prettyTermEnglish s <> " is " <> prettyCompoundEnglish sts
 prettyStatementEnglish _ (Statement [SignedTerm ws (Atomic s) [], SignedTerm (Fixed Minus) (Compound sts) []]) =
-  prettyEnglishQuantifier ws <> prettyTerm s <> " is not (both " <> prettyCompoundEnglish sts <> ")"
+  prettyEnglishQuantifier ws <> prettyTermEnglish s <> " is not (both " <> prettyCompoundEnglish sts <> ")"
 prettyStatementEnglish rl stmt@(Statement sts)
   | hasRelational sts = prettyRelationalEnglish rl sts
   | otherwise = prettyStatement stmt -- fallback for multi-term sorites
@@ -117,7 +123,7 @@ prettyRelationalEnglish :: RelLexicon -> [SignedTerm] -> Text
 prettyRelationalEnglish rl sts =
   case partitionRelational sts of
     Just (subj, rel, obj) ->
-      let forms = lookupRelForms rl (termName (term rel))
+      let forms = lookupRelForms rl (termBaseName (term rel))
           subjPos = case positions subj of
             (p : _) -> p
             [] -> 0
@@ -130,7 +136,7 @@ prettyRelationalEnglish rl sts =
           relForm = if isActive then relActive forms else relPassive forms
           subjQ = prettyQuantifier (sign subj)
           objQ = prettyQuantifier (sign obj)
-       in subjQ <> prettyTerm (term subj) <> " is " <> relForm <> " " <> objQ <> prettyTerm (term obj)
+       in subjQ <> prettyTermEnglish (term subj) <> " is " <> relForm <> " " <> objQ <> prettyTermEnglish (term obj)
     Nothing ->
       -- Can't identify subject/relation/object — fall back to algebraic
       T.intercalate " " (map prettySignedTerm sts)
@@ -230,7 +236,7 @@ prettyCompoundEnglish :: [SignedTerm] -> Text
 prettyCompoundEnglish sts =
   T.intercalate " and " (map prettyCompoundElement sts)
   where
-    prettyCompoundElement (SignedTerm _ (Atomic t) _) = prettyTerm t
+    prettyCompoundElement (SignedTerm _ (Atomic t) _) = prettyTermEnglish t
     prettyCompoundElement (SignedTerm _ (Compound inner) _) =
       "(" <> prettyCompoundEnglish inner <> ")"
 

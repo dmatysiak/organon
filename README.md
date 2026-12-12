@@ -253,13 +253,17 @@ rel Love "Lover-of" "Loved-by"
 
 ### Complementation
 
-`non-` prefixes a complemented term:
+In algebraic notation, `-` before a term marks complementation:
 
 ```
-- S + non-P
+- S + -P
 ```
 
-In English: "every S is non-P".
+In English notation, `non-` is used instead:
+
+```
+every S is non-P
+```
 
 ### `.tfl` file format
 
@@ -305,7 +309,7 @@ proof Converted
 
 ### TFL holes
 
-Use `?` for unknown terms, signs or entire statements:
+Use `?` for an unknown term, an unknown subscript or an entire statement:
 
 ```
 proof FindConclusion
@@ -317,7 +321,44 @@ proof FindPremise
   ?
   - S + M
   ∴ - S + P
+
+-- term holes: the sign is given, the term is unknown
+proof FindMiddle
+  - M + P
+  - S + ?
+  ∴ - S + P
+
+-- term holes in English syntax
+proof FindMiddleEng
+  every M is P
+  every S is ?
+  ∴ every S is P
+
+-- subscript holes: one index, or the whole list
+proof FindSubscripts
+  - Boy<1> + Love<1,?> + Girl<?>
+  - Girl<2> + Woman<2>
+  ∴ - Boy<1> + Love<1,2> + Woman<2>
+
+-- any term with any subscripts
+proof FindRelatum
+  - Boy<1> + Love<1,2> + Girl<2>
+  - Girl<2> + ?<?>
+  ∴ - Boy<1> + Love<1,2> + Woman<2>
 ```
+
+A term hole takes a sign (`+ ?`, `- ?`, `* ?`) and optional subscripts
+(`+ ?<2>`). In English syntax it can stand for the subject, an atomic
+predicate or the object of a relation.
+
+A subscript hole stands for one index (`Love<1,?>`) or, written `<?>`,
+for a whole non-empty subscript list of any length. `+ ?` matches only
+terms without subscripts. `+ ?<?>` matches any subscripted term.
+
+The solver tries the terms and subscripts that already occur in the proof
+and agree with what is written, and offers each assignment that makes the
+inference valid. It does not invent values: a term or subscript list that
+occurs only in holes is never proposed.
 
 The LSP and REPL solve holes by computing valid cancellations.
 
@@ -334,7 +375,8 @@ Commands:
 | `- S + M; - M + P; - S + P` | validate an inference (default)              |
 | `:validate <inf>`           | check cancellation validity                  |
 | `:prove <inf>`              | validate and show which terms cancel         |
-| `:solve <premises>`         | compute valid conclusion (use `?` for holes) |
+| `:solve <premises>`         | compute valid conclusion from premises       |
+| `:solve <inference>`        | fill `?` holes or a `?` conclusion           |
 | `:output tfl\|english`      | set display mode                             |
 | `:help`                     | show available commands                      |
 

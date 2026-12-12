@@ -24,6 +24,7 @@ import {
 // TFL imports
 import {
   parseInference as parseTflInference,
+  parseInferenceH as parseTflInferenceH,
   parseStatement as parseTflStatement,
   ParseError as TflParseError,
 } from "./core/tfl/parser";
@@ -31,6 +32,8 @@ import {
   validate as tflValidate,
   cancellation as tflCancellation,
 } from "./core/tfl/validity";
+import { solveHoles as solveTflHoles } from "./core/tfl/hole";
+import { fromConcreteH as tflFromConcreteH } from "./core/tfl/document";
 import type { Inference as TflInference } from "./core/tfl/types";
 import type { ValidationResult as TflValidationResult } from "./core/tfl/validity";
 import {
@@ -121,6 +124,7 @@ function handleHelp(): OutputLine[] {
       ),
       info("  :prove <inference>      Validate and show cancellation details"),
       info("  :solve <premises>       Compute conclusion from premises"),
+      info("  :solve <inference>      Fill ? holes (+ ?, + R<1,?>) or a ? conclusion"),
       info("  :output tfl|english|visual  Set display mode"),
       info("  :tree [<name>]          Show term tree from buffer proofs"),
       info(
@@ -395,6 +399,7 @@ function handleTflProve(input: string): OutputLine[] {
 }
 
 function handleTflSolve(input: string): OutputLine[] {
+  if (input.includes("?")) return handleTflSolveHoles(input);
   const parts = input.split(";").map((s) => s.trim());
   const stmts: TflStatement[] = [];
   for (const part of parts) {
@@ -404,6 +409,47 @@ function handleTflSolve(input: string): OutputLine[] {
     }
     stmts.push(parsed);
   }
+  return tflSolveConclusion(stmts);
+}
+
+/** An inference with holes: fill term and subscript holes, or compute a `?` conclusion. */
+function handleTflSolveHoles(input: string): OutputLine[] {
+  const parsed = parseTflInferenceH(input);
+  if (parsed instanceof TflParseError) {
+    return [err(`Parse error: ${parsed.message}`)];
+  }
+  const solutions = solveTflHoles(parsed);
+  if (solutions !== null) {
+    if (solutions.length === 0) return [err("No solution.")];
+    const renderInf =
+      tflOutputMode === "english"
+        ? (i: TflInference) => prettyTflInferenceEnglish(new Map(), i)
+        : prettyTflInference;
+    return solutions.flatMap((sol, i) => [
+      ...(i > 0 ? [info("")] : []),
+      ...renderInf(sol.inference).split("\n").map(result),
+    ]);
+  }
+  const stmts: TflStatement[] = [];
+  for (const premH of parsed.premises) {
+    const stmt = tflFromConcreteH(premH);
+    if (stmt !== null) stmts.push(stmt);
+  }
+  if (
+    parsed.conclusion.tag === "WholeStmtH" &&
+    stmts.length === parsed.premises.length
+  ) {
+    return tflSolveConclusion(stmts);
+  }
+  return [
+    err(
+      "Cannot solve: use term holes (+ ?, every ? is P), subscript holes (+ R<1,?>) or ? for the whole conclusion.",
+    ),
+  ];
+}
+
+/** Compute the valid conclusion from the premises' uncancelled terms. */
+function tflSolveConclusion(stmts: TflStatement[]): OutputLine[] {
   if (stmts.length < 2) {
     return [err("Need at least 2 premises to solve.")];
   }

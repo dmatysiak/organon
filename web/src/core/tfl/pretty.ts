@@ -9,6 +9,7 @@ import {
   type Inference,
   type RelLexicon,
   term,
+  termBaseName,
   lookupRelForms,
 } from "./types";
 import type { Cancellation, CancelledPair, ValidationResult } from "./validity";
@@ -18,7 +19,11 @@ import type { Cancellation, CancelledPair, ValidationResult } from "./validity";
 // ---------------------------------------------------------------------------
 
 export function prettyTerm(t: Term): string {
-  return t.complemented ? "non-" + t.termName : t.termName;
+  return t.tag === "TermComp" ? "-" + prettyTerm(t.inner) : t.name;
+}
+
+export function prettyTermEnglish(t: Term): string {
+  return t.tag === "TermComp" ? "non-" + prettyTermEnglish(t.inner) : t.name;
 }
 
 export function prettySign(s: Sign): string {
@@ -81,19 +86,19 @@ export function prettyStatementEnglish(
     const nonRels = ts.filter((st) => st.positions.length < 2);
     if (rel && nonRels.length === 2) {
       const [subj, obj] = nonRels;
-      const forms = lookupRelForms(rl, term(rel).termName);
+      const forms = lookupRelForms(rl, termBaseName(term(rel)));
       const subjPos = subj.positions[0] ?? 0;
       const relFirstPos = rel.positions[0] ?? 0;
       const isActive = subjPos === relFirstPos;
       const relForm = isActive ? forms.relActive : forms.relPassive;
       return (
         prettyQuantifier(subj.sign) +
-        prettyTerm(term(subj)) +
+        prettyTermEnglish(term(subj)) +
         " is " +
         relForm +
         " " +
         prettyQuantifier(obj.sign) +
-        prettyTerm(term(obj))
+        prettyTermEnglish(term(obj))
       );
     }
   }
@@ -103,7 +108,7 @@ export function prettyStatementEnglish(
     if (a.termExpr.tag === "Atomic" && b.termExpr.tag === "Compound") {
       if (a.sign.tag === "Fixed" || a.sign.tag === "Wild") {
         const subjQ = prettyQuantifier(a.sign);
-        const sName = prettyTerm(a.termExpr.term);
+        const sName = prettyTermEnglish(a.termExpr.term);
         if (b.sign.tag === "Fixed" && b.sign.sign === Sign.Plus) {
           return (
             subjQ + sName + " is " + prettyCompoundEnglish(b.termExpr.elements)
@@ -123,23 +128,23 @@ export function prettyStatementEnglish(
     if (a.termExpr.tag === "Atomic" && b.termExpr.tag === "Atomic") {
       if (a.sign.tag === "Fixed" && b.sign.tag === "Fixed") {
         if (a.sign.sign === Sign.Minus && b.sign.sign === Sign.Plus) {
-          return `every ${prettyTerm(a.termExpr.term)} is ${prettyTerm(b.termExpr.term)}`;
+          return `every ${prettyTermEnglish(a.termExpr.term)} is ${prettyTermEnglish(b.termExpr.term)}`;
         }
         if (a.sign.sign === Sign.Minus && b.sign.sign === Sign.Minus) {
-          return `no ${prettyTerm(a.termExpr.term)} is ${prettyTerm(b.termExpr.term)}`;
+          return `no ${prettyTermEnglish(a.termExpr.term)} is ${prettyTermEnglish(b.termExpr.term)}`;
         }
         if (a.sign.sign === Sign.Plus && b.sign.sign === Sign.Plus) {
-          return `some ${prettyTerm(a.termExpr.term)} is ${prettyTerm(b.termExpr.term)}`;
+          return `some ${prettyTermEnglish(a.termExpr.term)} is ${prettyTermEnglish(b.termExpr.term)}`;
         }
         if (a.sign.sign === Sign.Plus && b.sign.sign === Sign.Minus) {
-          return `some ${prettyTerm(a.termExpr.term)} is not ${prettyTerm(b.termExpr.term)}`;
+          return `some ${prettyTermEnglish(a.termExpr.term)} is not ${prettyTermEnglish(b.termExpr.term)}`;
         }
       }
       if (a.sign.tag === "Wild" && b.sign.tag === "Fixed") {
         if (b.sign.sign === Sign.Plus) {
-          return `* ${prettyTerm(a.termExpr.term)} is ${prettyTerm(b.termExpr.term)}`;
+          return `* ${prettyTermEnglish(a.termExpr.term)} is ${prettyTermEnglish(b.termExpr.term)}`;
         }
-        return `* ${prettyTerm(a.termExpr.term)} is not ${prettyTerm(b.termExpr.term)}`;
+        return `* ${prettyTermEnglish(a.termExpr.term)} is not ${prettyTermEnglish(b.termExpr.term)}`;
       }
     }
   }
@@ -176,7 +181,7 @@ function prettyCompoundEnglish(elements: readonly SignedTerm[]): string {
 
 function prettyCompoundElementEnglish(st: SignedTerm): string {
   if (st.termExpr.tag === "Atomic") {
-    return prettyTerm(st.termExpr.term);
+    return prettyTermEnglish(st.termExpr.term);
   }
   return "(" + prettyCompoundEnglish(st.termExpr.elements) + ")";
 }

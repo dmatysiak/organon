@@ -66,7 +66,7 @@ export function fromConcreteH(sh: StatementH): Statement | null {
   if (sh.tag === "WholeStmtH") return null;
   const terms: import("./types").SignedTerm[] = [];
   for (const sth of sh.terms) {
-    if (sth.tag === "HoleSTH") return null;
+    if (sth.tag !== "ConcreteSTH") return null;
     terms.push(sth.st);
   }
   return { terms };

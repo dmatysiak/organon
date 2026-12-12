@@ -2,6 +2,7 @@
 // Reference: Englebretsen, "Robust Reality" (2012)
 
 import { Sign, type Term, type SignedTerm, type Statement } from "./types";
+import { prettyTerm } from "./pretty";
 import {
   NODE_H,
   nodeWidth,
@@ -76,7 +77,7 @@ export type TermTreeData = {
 // ---------------------------------------------------------------------------
 
 function termKey(t: Term): string {
-  return t.complemented ? "non-" + t.termName : t.termName;
+  return prettyTerm(t);
 }
 
 /** Extract the term relation from a 2-term monadic statement, if any. */
