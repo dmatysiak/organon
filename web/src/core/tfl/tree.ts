@@ -12,6 +12,7 @@ import type { SignedTerm, Statement, Inference } from "./types";
 import type { Cancellation, CancelledPair, ValidationResult } from "./validity";
 import { cancellation, validate } from "./validity";
 import { prettySignedTerm, prettyTerm } from "./pretty";
+import { RELATION_COLOR, relationalBindings } from "./treeutil";
 
 // ---------------------------------------------------------------------------
 // Data model
@@ -36,11 +37,24 @@ export type CancelEdge = {
   readonly node2: [number, number];
 };
 
+/**
+ * A relational binding inside one statement: the term at `argIndex` fills
+ * the slot of the relational term at `relIndex` that carries `subscript`.
+ */
+export type BindEdge = {
+  /** Premise index, or -1 for the conclusion. */
+  readonly premiseIndex: number;
+  readonly relIndex: number;
+  readonly argIndex: number;
+  readonly subscript: number;
+};
+
 export type TreeData = {
   readonly premises: readonly Statement[];
   readonly conclusion: Statement;
   readonly nodes: readonly TermNode[];
   readonly edges: readonly CancelEdge[];
+  readonly bindings: readonly BindEdge[];
   readonly uncancelledNodes: readonly TermNode[];
   readonly valid: boolean;
 };
@@ -86,11 +100,25 @@ export function buildTree(inf: Inference, result: ValidationResult): TreeData {
 
   const uncancelledNodes = nodes.filter((n) => !n.cancelled);
 
+  const bindings: BindEdge[] = [];
+  const addBindings = (stmt: Statement, premiseIndex: number) => {
+    for (const { relIndex, argIndices } of relationalBindings(stmt.terms)) {
+      argIndices.forEach((argIndex, slot) => {
+        if (argIndex < 0) return;
+        const subscript = stmt.terms[relIndex].positions[slot];
+        bindings.push({ premiseIndex, relIndex, argIndex, subscript });
+      });
+    }
+  };
+  inf.premises.forEach(addBindings);
+  addBindings(inf.conclusion, -1);
+
   return {
     premises: inf.premises,
     conclusion: inf.conclusion,
     nodes,
     edges,
+    bindings,
     uncancelledNodes,
     valid: result.tag === "Valid",
   };
@@ -147,7 +175,7 @@ const NODE_W = 80;
 const NODE_H = 32;
 const H_GAP = 16;
 const V_GAP = 48;
-const PAD = 16;
+const PAD = 24;
 const CONCL_GAP = 24;
 
 type Rect = { x: number; y: number; w: number; h: number };
@@ -223,6 +251,61 @@ function layoutTree(tree: TreeData): {
   };
 }
 
+type BindingArc = {
+  /** SVG path data. */
+  readonly d: string;
+  /** Position and text of the subscript label. */
+  readonly lx: number;
+  readonly ly: number;
+  readonly label: string;
+};
+
+/**
+ * Arcs over a statement's row joining each relational term to the terms
+ * in its slots. Each arc is labelled with the subscript it binds.
+ */
+function bindingArcs(
+  tree: TreeData,
+  nodeRect: Map<string, Rect>,
+  conclItems: ConclItem[],
+): BindingArc[] {
+  const rectOf = (premiseIndex: number, termIndex: number): Rect | undefined =>
+    premiseIndex < 0
+      ? conclItems[termIndex]?.rect
+      : nodeRect.get(`${premiseIndex},${termIndex}`);
+  const arcs: BindingArc[] = [];
+  for (const b of tree.bindings) {
+    const rel = rectOf(b.premiseIndex, b.relIndex);
+    const arg = rectOf(b.premiseIndex, b.argIndex);
+    if (!rel || !arg) continue;
+    // Attach off-center, toward the other end, to stay clear of the
+    // cancellation and flow lines that meet the middle of a node.
+    const dir = arg.x > rel.x ? 1 : -1;
+    const x1 = rel.x + rel.w / 2 + (dir * rel.w) / 4;
+    const x2 = arg.x + arg.w / 2 - (dir * arg.w) / 4;
+    const y = rel.y;
+    const mx = (x1 + x2) / 2;
+    arcs.push({
+      d: `M ${x1} ${y} Q ${mx} ${y - 18} ${x2} ${y}`,
+      lx: mx,
+      ly: y - 11,
+      label: String(b.subscript),
+    });
+  }
+  return arcs;
+}
+
+function emitBindingArcs(parts: string[], arcs: BindingArc[]): void {
+  for (const a of arcs) {
+    parts.push(
+      `<path d="${a.d}" fill="none" stroke="${RELATION_COLOR}" stroke-width="1.5" opacity="0.8"/>`,
+    );
+    parts.push(
+      `<text x="${a.lx}" y="${a.ly}" text-anchor="middle" font-size="10" fill="${RELATION_COLOR}">${a.label}</text>`,
+    );
+  }
+}
+
 /** Render the tree as a raw SVG string (for static contexts / export). */
 export function renderTreeSvg(tree: TreeData): string {
   const { premiseRows, conclItems, nodeRect, svgW, svgH, conclusionY } =
@@ -240,6 +323,7 @@ export function renderTreeSvg(tree: TreeData): string {
   emitFlowLines(parts, tree, nodeRect, conclItems);
   emitThereforeLine(parts, svgW, conclusionY);
   emitConclusionNodes(parts, conclItems, tree.valid);
+  emitBindingArcs(parts, bindingArcs(tree, nodeRect, conclItems));
 
   parts.push("</svg>");
   return parts.join("\n");
@@ -413,6 +497,25 @@ export function renderTreeInteractive(tree: TreeData): HTMLElement {
     text.setAttribute("font-weight", "bold");
     text.textContent = item.label;
     svg.appendChild(text);
+  }
+
+  // Relational binding arcs
+  for (const a of bindingArcs(tree, nodeRect, conclItems)) {
+    const path = document.createElementNS(NS, "path");
+    path.setAttribute("d", a.d);
+    path.setAttribute("fill", "none");
+    path.setAttribute("stroke", RELATION_COLOR);
+    path.setAttribute("stroke-width", "1.5");
+    path.setAttribute("opacity", "0.8");
+    svg.appendChild(path);
+    const label = document.createElementNS(NS, "text");
+    label.setAttribute("x", String(a.lx));
+    label.setAttribute("y", String(a.ly));
+    label.setAttribute("text-anchor", "middle");
+    label.setAttribute("font-size", "10");
+    label.setAttribute("fill", RELATION_COLOR);
+    label.textContent = a.label;
+    svg.appendChild(label);
   }
 
   // Tooltip element

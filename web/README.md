@@ -97,7 +97,9 @@ propositions. The editor will offer code actions to fill them in.
 - **Tabbed editor** — multiple buffers with rename (double-click tab).
 - **REPL** — built-in interactive panel supporting both Syl and TFL
   with `:output tfl|english|visual` mode switching and `:tree` for
-  Englebretsen term-tree visualization.
+  Englebretsen term-tree visualization. Relational terms show as arcs
+  joining a relation to the terms in its slots (visual mode) and as
+  labelled arrows between the related terms (`:tree`).
 - **Example presets** — toolbar buttons load sample Syl and TFL proofs.
 - **Save-as** — Cmd/Ctrl+S on an untitled buffer opens a save dialog.
 
